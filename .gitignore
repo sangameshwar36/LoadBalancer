@@ -1,0 +1,25 @@
+# Java / Maven
+backend-gateway/target/
+backend-gateway/data/
+*.class
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Local env
+.env

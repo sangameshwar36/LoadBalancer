@@ -1,0 +1,11 @@
+# Activate with: SPRING_PROFILES_ACTIVE=postgres
+# Expects a database created with: createdb smartlb
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/smartlb}
+    username: ${DB_USERNAME:smartlb}
+    password: ${DB_PASSWORD:smartlb}
+    driver-class-name: org.postgresql.Driver
+  h2:
+    console:
+      enabled: false

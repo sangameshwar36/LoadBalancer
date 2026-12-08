@@ -1,0 +1,27 @@
+package com.smartlb.gateway.repository;
+
+import com.smartlb.gateway.domain.BackendServer;
+import com.smartlb.gateway.domain.ServerStatus;
+import org.springframework.data.jpa.repository.EntityGraph;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+public interface BackendServerRepository extends JpaRepository<BackendServer, UUID> {
+
+    List<BackendServer> findAllByWebsiteIdOrderByServerNameAsc(UUID websiteId);
+
+    List<BackendServer> findAllByWebsiteIdAndStatusIn(UUID websiteId, Collection<ServerStatus> statuses);
+
+    /** Tenant-scoped lookup through the owning website. */
+    Optional<BackendServer> findByIdAndWebsiteCustomerId(UUID id, UUID customerId);
+
+    /** Every backend of every active website: the metric poller's work list. */
+    @EntityGraph(attributePaths = "website")
+    @Query("select b from BackendServer b where b.website.isActive = true")
+    List<BackendServer> findAllOfActiveWebsites();
+}
