@@ -22,7 +22,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -168,15 +167,12 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
         (status < 500 ? stats.successful : stats.failed).increment();
 
         response.setStatus(status);
-        upstream.headers().map().forEach((name, values) -> {
-            String lower = name.toLowerCase(Locale.ROOT);
-            if (lower.startsWith(":") || ProxyForwarder.HOP_BY_HOP.contains(lower)
-                    || lower.startsWith("x-smartlb-")) {
-                return;
-            }
-            values.forEach(v -> response.addHeader(name, v));
-        });
-        upstream.headers().firstValueAsLong("content-length").ifPresent(response::setContentLengthLong);
+        ProxyForwarder.forwardableResponseHeaders(upstream.headers().map())
+                .forEach((name, values) -> values.forEach(v -> response.addHeader(name, v)));
+        boolean chunked = upstream.headers().firstValue("transfer-encoding").isPresent();
+        if (!chunked) { // with Transfer-Encoding a Content-Length must be ignored (RFC 9112 §6.3)
+            upstream.headers().firstValueAsLong("content-length").ifPresent(response::setContentLengthLong);
+        }
         setObservabilityHeaders(response, route, attempt.target(), retried);
 
         try (InputStream in = upstream.body()) {

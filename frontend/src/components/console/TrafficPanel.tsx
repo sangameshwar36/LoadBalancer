@@ -22,7 +22,7 @@ export function TrafficPanel({ traffic, colors }: { traffic: WebsiteTraffic; col
       <div>
         <h3 className="mb-2 text-xs font-medium uppercase tracking-wide text-slate-500">Traffic share by server</h3>
         {rows.length === 0 ? (
-          <p className="py-6 text-center text-sm text-slate-500">No servers in this pool.</p>
+          <p className="py-6 text-center text-sm text-slate-500">No servers in this pool yet. The traffic share per server appears here once you add one.</p>
         ) : (
           <div style={{ height }} aria-label="Traffic share by server" role="img">
             <ResponsiveContainer width="100%" height="100%">

@@ -11,6 +11,7 @@ import { ServerPoolTable } from '../components/console/ServerPoolTable';
 import { AddServerForm } from '../components/console/AddServerForm';
 import { TrafficPanel } from '../components/console/TrafficPanel';
 import { HistoryCharts } from '../components/console/HistoryCharts';
+import { useToast } from '../components/Toast';
 
 const REFRESH_MS = 5_000;
 const HISTORY_LIMIT = 30;
@@ -27,6 +28,7 @@ export function WebsiteConsolePage() {
   const [polling, setPolling] = useState(false);
   const [lastCycle, setLastCycle] = useState<PollCycleResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
 
   const servers = useMemo(() => latest.data?.servers ?? [], [latest.data]);
   const colors = useMemo(() => seriesColorMap(servers), [servers]);
@@ -64,7 +66,14 @@ export function WebsiteConsolePage() {
   }
 
   async function addServer(req: CreateServerRequest) {
-    await api.addServer(websiteId, req);
+    const added = await api.addServer(websiteId, req);
+    toast.show(
+      'success',
+      `${added.serverName} added to the pool`,
+      servers.length === 0
+        ? 'Traffic starts flowing to it now. Its first health check and AI score arrive within 5 s.'
+        : 'Its first health check and AI score arrive within 5 s.',
+    );
     await refreshAll();
   }
 
@@ -72,9 +81,14 @@ export function WebsiteConsolePage() {
     setError(null);
     try {
       await api.removeServer(websiteId, s.serverId);
+      if (servers.length <= 1) {
+        toast.show('warning', `${s.serverName} removed: the pool is now empty`, 'Requests for this website get 503 until you add a server.');
+      } else {
+        toast.show('info', `${s.serverName} removed`, 'It no longer receives traffic.');
+      }
       await refreshAll();
     } catch (e) {
-      setError((e as Error).message);
+      toast.show('error', `Could not remove ${s.serverName}`, (e as Error).message);
     }
   }
 
@@ -93,7 +107,12 @@ export function WebsiteConsolePage() {
   const w = site.data;
   if (!w) {
     return site.error ? (
-      <ErrorBanner message={site.error.message} />
+      <div className="space-y-4 py-10">
+        <ErrorBanner message={site.error.message} />
+        <Button variant="secondary" onClick={() => void site.refresh()}>
+          Try again
+        </Button>
+      </div>
     ) : (
       <div className="flex items-center gap-2 py-16 text-sm text-slate-500">
         <Spinner /> Loading website…
@@ -139,6 +158,7 @@ export function WebsiteConsolePage() {
       </div>
 
       {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+      {latest.data && <PoolHealthNotice servers={servers} domainHost={w.domainHost} active={w.isActive} />}
       {!w.isActive && (
         <div className="rounded-md bg-yellow-50 px-4 py-3 text-sm text-yellow-800 ring-1 ring-yellow-200">
           This website is paused: requests for <span className="font-mono">{w.domainHost}</span> get 404 and the scheduled poller skips it. “Poll &amp; rescore now” still works.
@@ -159,7 +179,7 @@ export function WebsiteConsolePage() {
         }
       >
         {latest.data ? (
-          <ServerPoolTable servers={servers} colors={colors} onRemove={removeServer} />
+          <ServerPoolTable servers={servers} colors={colors} onRemove={removeServer} domainHost={w.domainHost} />
         ) : (
           <div className="flex items-center gap-2 py-6 text-sm text-slate-500">
             <Spinner /> Loading servers…
@@ -181,6 +201,35 @@ export function WebsiteConsolePage() {
       </div>
     </div>
   );
+}
+
+/** Warns when visitors would get 503: an empty pool, or a pool where no server is routable. */
+export function PoolHealthNotice({ servers, domainHost, active }: { servers: ServerLatestMetrics[]; domainHost: string; active: boolean }) {
+  if (!active) return null;
+  if (servers.length === 0) {
+    return (
+      <div role="status" className="rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200">
+        <p className="font-semibold">This website has no backend servers yet</p>
+        <p className="mt-0.5">
+          Requests for <span className="font-mono">{domainHost}</span> are answered with <span className="font-mono">503 Service Unavailable</span> until you
+          add at least one server below.
+        </p>
+      </div>
+    );
+  }
+  const routable = servers.filter((s) => s.status === 'HEALTHY' || s.status === 'DEGRADED').length;
+  if (routable === 0) {
+    return (
+      <div role="alert" className="rounded-md bg-red-50 px-4 py-3 text-sm text-red-800 ring-1 ring-red-200">
+        <p className="font-semibold">No server can take traffic right now</p>
+        <p className="mt-0.5">
+          All {servers.length} server(s) are down or have an open circuit, so visitors get <span className="font-mono">503</span>. SmartLB-AI keeps
+          health-checking them every 5 s and routes again as soon as one recovers.
+        </p>
+      </div>
+    );
+  }
+  return null;
 }
 
 function Loading({ error }: { error: Error | null }) {

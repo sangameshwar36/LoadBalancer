@@ -7,14 +7,26 @@ interface Props {
   servers: ServerLatestMetrics[];
   colors: Map<string, string>;
   onRemove: (server: ServerLatestMetrics) => Promise<void>;
+  domainHost?: string;
 }
 
-export function ServerPoolTable({ servers, colors, onRemove }: Props) {
+export function ServerPoolTable({ servers, colors, onRemove, domainHost }: Props) {
   const [removing, setRemoving] = useState<ServerLatestMetrics | null>(null);
   const [busy, setBusy] = useState(false);
 
   if (servers.length === 0) {
-    return <p className="py-6 text-center text-sm text-slate-500">No backend servers yet. Add one below to start routing traffic.</p>;
+    return (
+      <div className="py-8 text-center">
+        <div aria-hidden="true" className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-lg text-slate-400">
+          ⇄
+        </div>
+        <p className="mt-3 text-sm font-medium text-slate-800">No backend servers in this pool</p>
+        <p className="mx-auto mt-1 max-w-md text-sm text-slate-500">
+          Add a server below with its base URL (for example <span className="font-mono">http://127.0.0.1:9001</span>). SmartLB-AI health-checks it,
+          scores it every 5 s and starts routing{domainHost ? <> <span className="font-mono">{domainHost}</span></> : ''} traffic to it.
+        </p>
+      </div>
+    );
   }
 
   async function confirm() {

@@ -2,6 +2,7 @@ package com.smartlb.gateway.monitoring;
 
 import com.smartlb.gateway.contract.BackendMetricsPayload;
 import com.smartlb.gateway.domain.ServerStatus;
+import com.smartlb.gateway.security.BackendUrlPolicy;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -31,8 +32,10 @@ public class BackendProber {
 
     private final RestClient healthClient;
     private final RestClient metricsClient;
+    private final BackendUrlPolicy urlPolicy;
 
-    public BackendProber(RestClient.Builder builder, PollerProperties props) {
+    public BackendProber(RestClient.Builder builder, PollerProperties props, BackendUrlPolicy urlPolicy) {
+        this.urlPolicy = urlPolicy;
         this.healthClient = builder.clone().requestFactory(factory(props.healthTimeout())).build();
         this.metricsClient = builder.clone().requestFactory(factory(props.metricsTimeout())).build();
     }
@@ -51,6 +54,12 @@ public class BackendProber {
 
     public ProbeResult probe(Target t) {
         Instant checkedAt = Instant.now();
+        // Re-checked on every probe: a host name may have been re-pointed at a blocked address since registration.
+        var blocked = urlPolicy.violation(t.baseUrl());
+        if (blocked.isPresent()) {
+            return new ProbeResult(t, checkedAt, false, "blocked by backend URL policy: baseUrl " + blocked.get(),
+                    null, null);
+        }
         try {
             healthClient.get().uri(t.baseUrl() + t.healthEndpoint()).retrieve().toBodilessEntity();
         } catch (Exception e) {

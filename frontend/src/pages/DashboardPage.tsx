@@ -6,6 +6,7 @@ import type { RoutingStrategy, WebsiteSummary } from '../api/types';
 import { usePolling } from '../hooks/usePolling';
 import { strategyLabel } from '../lib/format';
 import { ActiveBadge, Button, Card, ErrorBanner, Modal, Spinner, TextField } from '../components/ui';
+import { useToast } from '../components/Toast';
 
 export function DashboardPage() {
   const sites = usePolling((signal) => api.listWebsites(signal), 15_000, []);
@@ -25,13 +26,21 @@ export function DashboardPage() {
         <Button onClick={() => setShowCreate(true)}>+ Register website</Button>
       </div>
 
-      {sites.error && <ErrorBanner message={sites.error.message} />}
+      {sites.error && !(sites.error instanceof ApiError && sites.error.status === 0) && <ErrorBanner message={sites.error.message} />}
       {actionError && <ErrorBanner message={actionError} onDismiss={() => setActionError(null)} />}
 
       <Card>
         {sites.loading && !sites.data ? (
           <div className="flex items-center gap-2 py-8 text-sm text-slate-500">
             <Spinner /> Loading websites…
+          </div>
+        ) : sites.error && !sites.data ? (
+          <div className="py-10 text-center">
+            <p className="text-sm font-medium text-slate-800">Couldn't load your websites</p>
+            <p className="mt-1 text-sm text-slate-500">{sites.error.message}</p>
+            <Button variant="secondary" className="mt-4" onClick={() => void sites.refresh()}>
+              Try again
+            </Button>
           </div>
         ) : list.length === 0 ? (
           <div className="py-10 text-center">
@@ -99,7 +108,14 @@ export function DashboardPage() {
   );
 }
 
-function HealthyCount({ healthy, total }: { healthy: number; total: number }) {
+export function HealthyCount({ healthy, total }: { healthy: number; total: number }) {
+  if (total === 0) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 ring-1 ring-inset ring-amber-300" title="Requests get 503 until a backend server is added">
+        ! No servers yet
+      </span>
+    );
+  }
   const tone = total === 0 ? 'text-slate-500' : healthy === total ? 'text-green-700' : healthy === 0 ? 'text-red-700' : 'text-yellow-700';
   return (
     <span className={`font-medium ${tone}`}>
@@ -110,6 +126,7 @@ function HealthyCount({ healthy, total }: { healthy: number; total: number }) {
 
 function CreateWebsiteModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
+  const toast = useToast();
   const [name, setName] = useState('');
   const [domainHost, setDomainHost] = useState('');
   const [strategy, setStrategy] = useState<RoutingStrategy>('AI_WEIGHTED');
@@ -134,6 +151,7 @@ function CreateWebsiteModal({ open, onClose }: { open: boolean; onClose: () => v
     try {
       const created = await api.createWebsite({ name: name.trim(), domainHost: domainHost.trim(), routingStrategy: strategy });
       close();
+      toast.show('success', `${created.name} registered`, 'Next: add at least one backend server. Until then, requests for this host get 503.');
       navigate(`/websites/${created.id}`);
     } catch (err) {
       if (err instanceof ApiError) setFieldErrors(err.fieldErrors);

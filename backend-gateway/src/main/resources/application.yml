@@ -1,5 +1,9 @@
 server:
   port: ${SERVER_PORT:8080}
+  max-http-request-header-size: 16KB   # all request headers together; larger is 400
+  tomcat:
+    max-swallow-size: 12MB             # bytes Tomcat drains from an aborted (e.g. 413) upload before closing
+    max-http-form-post-size: 12MB
   error:
     include-message: always
     include-stacktrace: never
@@ -55,6 +59,10 @@ management:
 
 smartlb:
   security:
+    # SSRF guard for customer-registered backend baseUrls (BackendUrlPolicy). Cloud metadata addresses
+    # (169.254.0.0/16, fd00:ec2::254) are always refused. true = loopback/private/link-local backends allowed,
+    # which local dev needs for http://127.0.0.1:9001-9003. The postgres (production) profile sets false.
+    allow-private-backends: ${SMARTLB_ALLOW_PRIVATE_BACKENDS:true}
     jwt:
       # Base64-encoded HMAC key (>= 256 bits). DEV ONLY - always override with JWT_SECRET outside local dev:
       #   openssl rand -base64 48
@@ -83,7 +91,7 @@ smartlb:
   proxy:
     connect-timeout: ${PROXY_CONNECT_TIMEOUT:2s}  # connection failure -> passive failure + retry
     read-timeout: ${PROXY_READ_TIMEOUT:30s}       # time until backend response headers
-    max-request-body: 10485760                    # 10 MiB, buffered so the retry can replay it
+    max-request-body: ${PROXY_MAX_REQUEST_BODY:10485760}  # bytes (10 MiB); buffered so the retry can replay it, larger is 413
     retry-statuses: 502,503,504
 
 logging:

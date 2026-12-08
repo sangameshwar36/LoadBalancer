@@ -13,6 +13,16 @@ The JWT is kept in `localStorage` (`smartlb.token`) and sent as `Authorization: 
 call. Any `401` from an authenticated call clears it and returns to `/login`. Error messages and per-field
 validation errors come from the gateway's error body (CONTRACTS.md §3).
 
+Empty states and outages:
+
+* A website with **0 servers** is flagged "No servers yet" in the list, and its console explains that visitors get
+  `503` until a server is added. A pool where every server is down or circuit-open shows a red warning.
+* Adding or removing a server, or registering a website, confirms with a toast (bottom right).
+* If `backend-gateway` is unreachable (network error, or `502`/`503`/`504` from a proxy in front of it), an amber
+  banner appears under the header, the last data stays on screen, and the dashboard re-checks
+  `/actuator/health` every 5 s (or on **Retry now**). When the gateway is back the banner disappears and a
+  "Reconnected" toast confirms it.
+
 ## Run it
 
 Requires Node.js 20.19+ (or 22.12+) and npm.

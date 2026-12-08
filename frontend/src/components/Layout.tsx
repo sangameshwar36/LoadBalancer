@@ -1,6 +1,7 @@
 import { Link, NavLink, Outlet } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { Button } from './ui';
+import { GatewayStatusBanner } from './GatewayStatusBanner';
 
 export function Layout() {
   const { customer, logout } = useAuth();
@@ -34,6 +35,7 @@ export function Layout() {
           </div>
         </div>
       </header>
+      <GatewayStatusBanner />
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
         <Outlet />
       </main>

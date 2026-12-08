@@ -1,0 +1,32 @@
+# Caddy terminates TLS (automatic Let's Encrypt certificates) for three kinds of hosts:
+#   APP_DOMAIN    the customer dashboard (static React build)
+#   API_DOMAIN    backend-gateway's management API (/api/**, /actuator/health)
+#   SITE_DOMAINS  customer websites served through SmartLB-AI's Host-header reverse proxy
+# Every host must have a DNS A/AAAA (or CNAME) record pointing at this VM before Caddy can get a certificate.
+
+{
+	email {$ACME_EMAIL}
+}
+
+(gateway) {
+	request_body {
+		max_size 10MB # keep in step with PROXY_MAX_REQUEST_BODY (the gateway answers 413 above it)
+	}
+	# Host is passed through unchanged (the gateway routes on it); Caddy adds X-Forwarded-For/-Proto/-Host.
+	reverse_proxy backend-gateway:8080
+}
+
+{$APP_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy frontend:80
+}
+
+{$API_DOMAIN} {
+	import gateway
+}
+
+# Space- or comma-separated list, e.g. "www.example-college.edu, example-college.edu".
+# Each must match a website's domainHost registered in the dashboard.
+{$SITE_DOMAINS} {
+	import gateway
+}

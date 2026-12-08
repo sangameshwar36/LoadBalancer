@@ -29,6 +29,10 @@ public class JwtService {
 
     public JwtService(JwtProperties props) {
         this.props = props;
+        if (props.secret().contains("${")) { // property placeholder left unresolved, e.g. ${JWT_SECRET} in prod
+            throw new IllegalStateException("JWT_SECRET is not set. The postgres (production) profile has no "
+                    + "default signing key; generate one with: openssl rand -base64 48");
+        }
         byte[] keyBytes = Decoders.BASE64.decode(props.secret());
         if (keyBytes.length < 32) {
             throw new IllegalStateException("smartlb.security.jwt.secret must decode to at least 256 bits");

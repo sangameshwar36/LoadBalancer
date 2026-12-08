@@ -1,5 +1,6 @@
 package com.smartlb.gateway.proxy;
 
+import com.smartlb.gateway.security.BackendUrlPolicy;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -9,7 +10,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
-import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,11 +33,20 @@ public class ProxyForwarder {
     /** Set by the proxy itself, never copied from the client. */
     private static final Set<String> REPLACED = Set.of("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto");
 
+    /** A forward refused by {@link BackendUrlPolicy}; handled like a connection failure (passive failure + retry). */
+    public static final class BlockedBackendException extends IOException {
+        public BlockedBackendException(String message) {
+            super(message);
+        }
+    }
+
     private final HttpClient client;
     private final ProxyProperties props;
+    private final BackendUrlPolicy urlPolicy;
 
-    public ProxyForwarder(ProxyProperties props) {
+    public ProxyForwarder(ProxyProperties props, BackendUrlPolicy urlPolicy) {
         this.props = props;
+        this.urlPolicy = urlPolicy;
         this.client = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(props.connectTimeout())
@@ -79,6 +89,10 @@ public class ProxyForwarder {
     }
 
     public Attempt forward(RouteTarget target, ForwardRequest req) {
+        var blocked = urlPolicy.violation(target.baseUrl());
+        if (blocked.isPresent()) {
+            return new Attempt(target, null, new BlockedBackendException("baseUrl " + blocked.get()));
+        }
         try {
             HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(target.baseUrl() + req.pathAndQuery()))
                     .timeout(props.readTimeout())
@@ -86,12 +100,7 @@ public class ProxyForwarder {
                             ? HttpRequest.BodyPublishers.noBody()
                             : HttpRequest.BodyPublishers.ofByteArray(req.body()));
 
-            Set<String> connectionTokens = connectionTokens(req.headers());
-            req.headers().forEach((name, values) -> {
-                String lower = name.toLowerCase(Locale.ROOT);
-                if (HOP_BY_HOP.contains(lower) || REPLACED.contains(lower) || connectionTokens.contains(lower)) {
-                    return;
-                }
+            forwardableRequestHeaders(req.headers()).forEach((name, values) -> {
                 for (String v : values) {
                     try {
                         b.header(name, v);
@@ -118,12 +127,56 @@ public class ProxyForwarder {
         }
     }
 
+    /**
+     * Client headers that may be sent on to the backend: drops hop-by-hop headers (including
+     * {@code Connection}, {@code Keep-Alive}, {@code Transfer-Encoding}, {@code Proxy-Authorization}), any header
+     * the client listed in {@code Connection}, and the {@code X-Forwarded-*} headers the proxy sets itself.
+     */
+    static Map<String, List<String>> forwardableRequestHeaders(Map<String, List<String>> headers) {
+        Set<String> tokens = connectionTokens(headers);
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        headers.forEach((name, values) -> {
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (!HOP_BY_HOP.contains(lower) && !REPLACED.contains(lower) && !tokens.contains(lower)) {
+                out.put(name, values);
+            }
+        });
+        return out;
+    }
+
+    /**
+     * Backend response headers that may be copied to the client: drops hop-by-hop headers and anything the backend
+     * listed in {@code Connection}, HTTP/2 pseudo-headers, and {@code X-SmartLB-*} (set by the proxy). Because
+     * {@code Transfer-Encoding} and {@code Content-Length} are never copied verbatim, the servlet container frames
+     * the body itself and a chunked backend response can never conflict with a declared length.
+     */
+    static Map<String, List<String>> forwardableResponseHeaders(Map<String, List<String>> headers) {
+        Set<String> tokens = connectionTokens(headers);
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        headers.forEach((name, values) -> {
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (!lower.startsWith(":") && !HOP_BY_HOP.contains(lower) && !tokens.contains(lower)
+                    && !lower.startsWith("x-smartlb-")) {
+                out.put(name, values);
+            }
+        });
+        return out;
+    }
+
     private static Set<String> connectionTokens(Map<String, List<String>> headers) {
-        String conn = first(headers, "connection");
-        if (conn == null) {
-            return Set.of();
+        Set<String> tokens = new java.util.HashSet<>();
+        for (var e : headers.entrySet()) {
+            if (e.getKey().equalsIgnoreCase("connection")) {
+                for (String v : e.getValue()) {
+                    for (String t : v.toLowerCase(Locale.ROOT).split(",")) {
+                        if (!t.isBlank()) {
+                            tokens.add(t.trim());
+                        }
+                    }
+                }
+            }
         }
-        return Set.copyOf(Arrays.asList(conn.toLowerCase(Locale.ROOT).split("\\s*,\\s*")));
+        return tokens;
     }
 
     private static String first(Map<String, List<String>> headers, String lowerName) {
