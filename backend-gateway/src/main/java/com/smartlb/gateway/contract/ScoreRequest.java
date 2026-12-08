@@ -19,7 +19,9 @@ public record ScoreRequest(
             @JsonProperty("status") String status,
             @JsonProperty("consecutive_failures") int consecutiveFailures,
             @JsonProperty("current_score") double currentScore,
-            @JsonProperty("metrics") Metrics metrics) {
+            @JsonProperty("metrics") Metrics metrics,
+            /* v1.1, optional: recent raw samples, oldest first, for trend detection. */
+            @JsonProperty("history") List<Metrics> history) {
     }
 
     public record Metrics(

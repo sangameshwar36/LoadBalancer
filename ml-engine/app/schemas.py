@@ -40,6 +40,8 @@ class ServerSnapshot(BaseModel):
     consecutive_failures: int = Field(0, ge=0)
     current_score: float = Field(50.0, ge=0, le=100)
     metrics: Optional[Metrics] = None
+    # Optional (contract v1.1, additive): recent RAW samples, oldest first, for trend/anomaly detection.
+    history: list[Metrics] = Field(default_factory=list, max_length=50)
 
 
 class ScoreRequest(BaseModel):

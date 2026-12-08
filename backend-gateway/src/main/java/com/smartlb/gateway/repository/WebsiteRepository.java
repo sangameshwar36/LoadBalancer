@@ -26,6 +26,9 @@ public interface WebsiteRepository extends JpaRepository<Website, UUID> {
     @EntityGraph(attributePaths = "backendServers")
     Optional<Website> findByDomainHostIgnoreCaseAndIsActiveTrue(String domainHost);
 
+    @Query("select w.id from Website w where w.isActive = true")
+    List<UUID> findActiveWebsiteIds();
+
     /** Server totals per website for one customer, in a single query (avoids N+1 on the list endpoint). */
     @Query("""
             select b.website.id as websiteId,

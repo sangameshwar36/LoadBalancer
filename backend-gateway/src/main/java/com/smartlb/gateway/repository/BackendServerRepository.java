@@ -30,4 +30,7 @@ public interface BackendServerRepository extends JpaRepository<BackendServer, UU
     @EntityGraph(attributePaths = "website")
     @Query("select b from BackendServer b where b.website.isActive = true")
     List<BackendServer> findAllOfActiveWebsites();
+
+    @Query("select b.id from BackendServer b where b.website.isActive = true")
+    List<UUID> findIdsOfActiveWebsites();
 }

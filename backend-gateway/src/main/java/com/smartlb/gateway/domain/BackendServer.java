@@ -22,6 +22,7 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Getter;
+import org.hibernate.annotations.DynamicUpdate;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
@@ -38,6 +39,7 @@ import java.util.UUID;
 @Setter
 @NoArgsConstructor
 @Entity
+@DynamicUpdate // poller and API write different columns; never overwrite the other's changes
 @Table(name = "backend_servers",
         uniqueConstraints = @UniqueConstraint(name = "uk_backend_servers_website_base_url",
                 columnNames = {"website_id", "base_url"}),
