@@ -1,5 +1,6 @@
 package com.smartlb.gateway.common.exception;
 
+import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
@@ -19,8 +20,10 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 @Slf4j
 @RestControllerAdvice
@@ -28,7 +31,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<ApiError> handleApi(ApiException ex, HttpServletRequest req) {
-        return build(ex.getStatus(), ex.getMessage(), req, null);
+        return build(ex.getStatus(), ex.getMessage(), req, ex.getFieldErrors());
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -49,12 +52,32 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.BAD_REQUEST, "Validation failed", req, fields);
     }
 
-    @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class,
-            MissingServletRequestParameterException.class})
-    public ResponseEntity<ApiError> handleBadRequest(Exception ex, HttpServletRequest req) {
-        String msg = ex instanceof HttpMessageNotReadableException
-                ? "Malformed JSON request body" : ex.getMessage();
-        return build(HttpStatus.BAD_REQUEST, msg, req, null);
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiError> handleUnreadable(HttpMessageNotReadableException ex, HttpServletRequest req) {
+        // A well-formed body with a wrongly-typed value (e.g. an unknown enum constant): report the field.
+        if (ex.getCause() instanceof InvalidFormatException ife && !ife.getPath().isEmpty()) {
+            String field = ife.getPath().stream()
+                    .map(r -> r.getFieldName() != null ? r.getFieldName() : "[" + r.getIndex() + "]")
+                    .collect(Collectors.joining("."));
+            Class<?> target = ife.getTargetType();
+            String allowed = target != null && target.isEnum()
+                    ? "; allowed values: " + Arrays.toString(target.getEnumConstants()) : "";
+            return build(HttpStatus.BAD_REQUEST, "Validation failed", req,
+                    Map.of(field, "invalid value '" + ife.getValue() + "'" + allowed));
+        }
+        return build(HttpStatus.BAD_REQUEST, "Malformed JSON request body", req, null);
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<ApiError> handleTypeMismatch(MethodArgumentTypeMismatchException ex,
+                                                       HttpServletRequest req) {
+        return build(HttpStatus.BAD_REQUEST, "Invalid value for parameter '" + ex.getName() + "'", req, null);
+    }
+
+    @ExceptionHandler(MissingServletRequestParameterException.class)
+    public ResponseEntity<ApiError> handleMissingParam(MissingServletRequestParameterException ex,
+                                                       HttpServletRequest req) {
+        return build(HttpStatus.BAD_REQUEST, ex.getMessage(), req, null);
     }
 
     @ExceptionHandler(DisabledException.class)

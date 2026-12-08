@@ -5,7 +5,7 @@ import com.smartlb.gateway.auth.dto.CustomerResponse;
 import com.smartlb.gateway.auth.dto.LoginRequest;
 import com.smartlb.gateway.auth.dto.RegisterRequest;
 import com.smartlb.gateway.common.exception.ConflictException;
-import com.smartlb.gateway.common.exception.ResourceNotFoundException;
+import com.smartlb.gateway.common.exception.NotFoundException;
 import com.smartlb.gateway.domain.Customer;
 import com.smartlb.gateway.repository.CustomerRepository;
 import com.smartlb.gateway.security.CustomerPrincipal;
@@ -52,7 +52,7 @@ public class AuthService {
                 new UsernamePasswordAuthenticationToken(normalizeEmail(req.email()), req.password()));
         CustomerPrincipal principal = (CustomerPrincipal) auth.getPrincipal();
         Customer customer = customerRepository.findById(principal.id())
-                .orElseThrow(() -> new ResourceNotFoundException("Customer not found"));
+                .orElseThrow(() -> new NotFoundException("Customer not found"));
         return toAuthResponse(customer);
     }
 
@@ -60,7 +60,7 @@ public class AuthService {
     public CustomerResponse me(UUID customerId) {
         return customerRepository.findById(customerId)
                 .map(CustomerResponse::from)
-                .orElseThrow(() -> new ResourceNotFoundException("Customer not found"));
+                .orElseThrow(() -> new NotFoundException("Customer not found"));
     }
 
     private AuthResponse toAuthResponse(Customer customer) {

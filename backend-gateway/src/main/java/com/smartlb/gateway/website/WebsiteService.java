@@ -1,0 +1,145 @@
+package com.smartlb.gateway.website;
+
+import com.smartlb.gateway.common.exception.ConflictException;
+import com.smartlb.gateway.common.exception.NotFoundException;
+import com.smartlb.gateway.common.util.HostNormalizer;
+import com.smartlb.gateway.domain.Customer;
+import com.smartlb.gateway.domain.RoutingStrategy;
+import com.smartlb.gateway.domain.Website;
+import com.smartlb.gateway.repository.BackendServerRepository;
+import com.smartlb.gateway.repository.CustomerRepository;
+import com.smartlb.gateway.repository.ServerMetricLogRepository;
+import com.smartlb.gateway.repository.WebsiteRepository;
+import com.smartlb.gateway.security.CurrentCustomer;
+import com.smartlb.gateway.server.dto.BackendServerResponse;
+import com.smartlb.gateway.website.dto.CreateWebsiteRequest;
+import com.smartlb.gateway.website.dto.UpdateWebsiteRequest;
+import com.smartlb.gateway.website.dto.WebsiteDetailResponse;
+import com.smartlb.gateway.website.dto.WebsiteSummaryResponse;
+import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+/**
+ * Website CRUD. Every method is scoped to the calling customer (from the SecurityContext);
+ * another tenant's website is indistinguishable from a missing one (404).
+ */
+@Service
+@RequiredArgsConstructor
+public class WebsiteService {
+
+    static final String DOMAIN_TAKEN = "domainHost is already registered";
+
+    private final WebsiteRepository websiteRepository;
+    private final BackendServerRepository backendServerRepository;
+    private final ServerMetricLogRepository metricLogRepository;
+    private final CustomerRepository customerRepository;
+    private final CurrentCustomer currentCustomer;
+
+    @Transactional
+    public WebsiteDetailResponse create(CreateWebsiteRequest req) {
+        UUID customerId = currentCustomer.id();
+        String host = HostNormalizer.normalize(req.domainHost(), "domainHost");
+        if (websiteRepository.existsByDomainHostIgnoreCase(host)) {
+            throw new ConflictException("domainHost", DOMAIN_TAKEN);
+        }
+
+        Customer owner = customerRepository.getReferenceById(customerId);
+        Website website = new Website(req.name().trim(), host);
+        website.setCustomer(owner);
+        website.setRoutingStrategy(req.routingStrategy() != null ? req.routingStrategy() : RoutingStrategy.AI_WEIGHTED);
+
+        website = saveCheckingDomain(website);
+        return WebsiteDetailResponse.from(website, List.of());
+    }
+
+    @Transactional(readOnly = true)
+    public List<WebsiteSummaryResponse> list() {
+        UUID customerId = currentCustomer.id();
+        Map<UUID, WebsiteRepository.ServerCounts> counts = websiteRepository.countServersPerWebsite(customerId)
+                .stream()
+                .collect(Collectors.toMap(WebsiteRepository.ServerCounts::getWebsiteId, Function.identity()));
+
+        return websiteRepository.findAllByCustomerIdOrderByCreatedAtAsc(customerId).stream()
+                .map(w -> {
+                    var c = counts.get(w.getId());
+                    long total = c == null ? 0 : c.getTotal();
+                    long healthy = c == null || c.getHealthy() == null ? 0 : c.getHealthy();
+                    return WebsiteSummaryResponse.from(w, total, healthy);
+                })
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public WebsiteDetailResponse get(UUID websiteId) {
+        return toDetail(findOwned(websiteId));
+    }
+
+    @Transactional
+    public WebsiteDetailResponse update(UUID websiteId, UpdateWebsiteRequest req) {
+        Website website = findOwned(websiteId);
+
+        if (req.name() != null) {
+            website.setName(req.name().trim());
+        }
+        if (req.domainHost() != null) {
+            String host = HostNormalizer.normalize(req.domainHost(), "domainHost");
+            if (!host.equals(website.getDomainHost())
+                    && websiteRepository.existsByDomainHostIgnoreCaseAndIdNot(host, website.getId())) {
+                throw new ConflictException("domainHost", DOMAIN_TAKEN);
+            }
+            website.setDomainHost(host);
+        }
+        if (req.routingStrategy() != null) {
+            website.setRoutingStrategy(req.routingStrategy());
+        }
+        if (req.isActive() != null) {
+            website.setIsActive(req.isActive());
+        }
+
+        return toDetail(saveCheckingDomain(website));
+    }
+
+    /** Deletes the website, its backend servers (JPA cascade) and their metric logs (bulk delete). */
+    @Transactional
+    public void delete(UUID websiteId) {
+        Website website = findOwned(websiteId);
+        metricLogRepository.deleteAllByWebsiteId(website.getId());
+        websiteRepository.delete(website);
+    }
+
+    /**
+     * Tenant-scoped lookup shared with {@code BackendServerService}.
+     *
+     * @throws NotFoundException if the website does not exist or belongs to another customer
+     */
+    @Transactional(readOnly = true)
+    public Website findOwned(UUID websiteId) {
+        return websiteRepository.findByIdAndCustomerId(websiteId, currentCustomer.id())
+                .orElseThrow(() -> new NotFoundException("Website not found"));
+    }
+
+    private WebsiteDetailResponse toDetail(Website website) {
+        List<BackendServerResponse> servers = backendServerRepository
+                .findAllByWebsiteIdOrderByServerNameAsc(website.getId()).stream()
+                .map(b -> BackendServerResponse.from(b, website.getId()))
+                .toList();
+        return WebsiteDetailResponse.from(website, servers);
+    }
+
+    /** The DB unique constraint is the final word if two requests race for the same host. */
+    private Website saveCheckingDomain(Website website) {
+        try {
+            return websiteRepository.saveAndFlush(website);
+        } catch (DataIntegrityViolationException e) {
+            throw new ConflictException("domainHost", DOMAIN_TAKEN);
+        }
+    }
+}

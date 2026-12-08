@@ -6,7 +6,7 @@ server metrics.
 
 | Component | Stack | Port | Status |
 |---|---|---|---|
-| `backend-gateway/` | Java 17, Spring Boot 3.3, Spring Security + JWT, JPA (H2 file DB / PostgreSQL) | `8080` | Auth + data model (Prompt 1) |
+| `backend-gateway/` | Java 17, Spring Boot 3.3, Spring Security + JWT, JPA (H2 file DB / PostgreSQL) | `8080` | Auth, data model, website & server pool APIs |
 | `ml-engine/` | Python 3.11, FastAPI | `8000` | `/health` + heuristic `/score` stub |
 | `frontend/` | Vite + React (later) | `5173` | Placeholder |
 
@@ -23,7 +23,11 @@ Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
 │       ├── main/java/com/smartlb/gateway/
 │       │   ├── SmartLbGatewayApplication.java
 │       │   ├── auth/                 # AuthController, AuthService, dto/
+│       │   ├── website/              # WebsiteController, WebsiteService, dto/
+│       │   ├── server/               # BackendServerController, BackendServerService, dto/
 │       │   ├── common/exception/     # ApiError, GlobalExceptionHandler, ApiException subclasses
+│       │   ├── common/util/          # HostNormalizer, UrlNormalizer
+│       │   ├── common/validation/    # @NullOrNotBlank
 │       │   ├── config/               # SecurityConfig, CorsConfig, MlEngineProperties
 │       │   ├── contract/             # Java mirrors of CONTRACTS.md
 │       │   ├── domain/               # Customer, Website, BackendServer, ServerMetricLog, enums
@@ -50,6 +54,7 @@ Customer 1──* Website 1──* BackendServer 1──* ServerMetricLog
 * `Website.domainHost` is unique and indexed; the proxy looks it up with
   `WebsiteRepository.findByDomainHostIgnoreCaseAndIsActiveTrue`.
 * Deleting a website cascades to its backend servers and their metric logs.
+* `(website_id, base_url)` is unique: the same backend URL can appear in different websites' pools, not twice in one.
 
 ## Run backend-gateway
 
@@ -125,6 +130,64 @@ curl -s http://localhost:8080/api/auth/me
 ```
 
 Health check (public): `curl -s http://localhost:8080/actuator/health`
+
+### Website & backend pool API
+
+All endpoints require `Authorization: Bearer <token>` and only ever act on the caller's own data.
+An id that does not exist **or belongs to another customer** returns `404` with the same body, so ids
+cannot be probed.
+
+| Method & path | Body | Success |
+|---|---|---|
+| `POST /api/websites` | `{"name","domainHost","routingStrategy"?}` | `201` + `Location`, website detail |
+| `GET /api/websites` | – | `200`, list with `serverCount` / `healthyServerCount` |
+| `GET /api/websites/{websiteId}` | – | `200`, detail incl. `servers[]` |
+| `PUT /api/websites/{websiteId}` | any of `{"name","domainHost","routingStrategy","isActive"}` | `200`, detail |
+| `DELETE /api/websites/{websiteId}` | – | `204` (servers + metric logs removed) |
+| `POST /api/websites/{websiteId}/servers` | `{"serverName","baseUrl","healthEndpoint"?,"metricsEndpoint"?}` | `201` + `Location`, server |
+| `GET /api/websites/{websiteId}/servers` | – | `200`, servers sorted by name |
+| `GET /api/websites/{websiteId}/servers/{serverId}` | – | `200`, server |
+| `PUT /api/websites/{websiteId}/servers/{serverId}` | any of `{"serverName","baseUrl","healthEndpoint","metricsEndpoint"}` | `200`, server |
+| `DELETE /api/websites/{websiteId}/servers/{serverId}` | – | `204` (its metric logs removed) |
+
+Rules:
+
+* `PUT` is a partial update: omitted fields keep their value.
+* `domainHost` is lower-cased and stripped of scheme, port, path and trailing dot
+  (`HTTP://Sample-CLG.local:8080/home` becomes `sample-clg.local`). It is unique across the platform: `409`.
+* `baseUrl` must be an absolute `http://` or `https://` URL without credentials, query or fragment. It is
+  stored lower-case, without trailing slash or default port (`HTTP://127.0.0.1:9001/` becomes
+  `http://127.0.0.1:9001`). It is unique within a website's pool: `409`.
+* New servers start `HEALTHY`, `aiScore` `50.0`, `consecutiveFailures` `0`, `lastCheckedAt` `null`.
+  Changing a server's `baseUrl` resets it to that state, because it now points at a different machine.
+* `healthEndpoint` / `metricsEndpoint` default to `/health` and `/metrics` and must start with `/`.
+* A pool holds at most 256 servers (the `/score` contract limit): `422` beyond that.
+
+### Register `sample_clg` and attach three local servers
+
+Log in (register first, as above, if needed) and keep the token:
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/login -H 'Content-Type: application/json' -d '{"email":"admin@sample-clg.local","password":"ChangeMe123!"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["accessToken"])')
+```
+
+Create the website and keep its id:
+
+```bash
+WEBSITE_ID=$(curl -s -X POST http://localhost:8080/api/websites -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"name":"sample_clg","domainHost":"sample-clg.local","routingStrategy":"AI_WEIGHTED"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+```
+
+Attach the three servers:
+
+```bash
+for i in 1 2 3; do curl -s -X POST "http://localhost:8080/api/websites/$WEBSITE_ID/servers" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "{\"serverName\":\"Server-$i\",\"baseUrl\":\"http://127.0.0.1:900$i\",\"healthEndpoint\":\"/health\",\"metricsEndpoint\":\"/metrics\"}"; echo; done
+```
+
+Check the result:
+
+```bash
+curl -s "http://localhost:8080/api/websites/$WEBSITE_ID" -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
+```
 
 ### Security rules
 

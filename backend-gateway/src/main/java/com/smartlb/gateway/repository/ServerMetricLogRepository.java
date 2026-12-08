@@ -20,6 +20,19 @@ public interface ServerMetricLogRepository extends JpaRepository<ServerMetricLog
 
     List<ServerMetricLog> findByBackendServerIdAndRecordedAtAfterOrderByRecordedAtAsc(UUID backendServerId, Instant since);
 
+    long countByBackendServerId(UUID backendServerId);
+
+    /** Bulk delete before a backend server is removed (one statement, no entity loading). */
+    @Modifying(flushAutomatically = true)
+    @Query("delete from ServerMetricLog m where m.backendServer.id = :serverId")
+    int deleteAllByBackendServerId(@Param("serverId") UUID serverId);
+
+    /** Bulk delete before a website (and its whole pool) is removed. */
+    @Modifying(flushAutomatically = true)
+    @Query("delete from ServerMetricLog m where m.backendServer.id in "
+            + "(select b.id from BackendServer b where b.website.id = :websiteId)")
+    int deleteAllByWebsiteId(@Param("websiteId") UUID websiteId);
+
     /** Retention clean-up. */
     @Modifying
     @Query("delete from ServerMetricLog m where m.recordedAt < :cutoff")
