@@ -6,6 +6,7 @@ import { Layout } from './components/Layout';
 import { LoginPage, RegisterPage } from './pages/AuthPages';
 import { DashboardPage } from './pages/DashboardPage';
 import { Spinner } from './components/ui';
+import { ToastProvider } from './components/Toast';
 
 // The console carries the chart library: load it on first visit so login and the list stay light.
 const WebsiteConsolePage = lazy(() => import('./pages/WebsiteConsolePage').then((m) => ({ default: m.WebsiteConsolePage })));
@@ -13,30 +14,32 @@ const WebsiteConsolePage = lazy(() => import('./pages/WebsiteConsolePage').then(
 export function App() {
   return (
     <AuthProvider>
-      <Routes>
-        <Route path="/login" element={<LoginPage />} />
-        <Route path="/register" element={<RegisterPage />} />
-        <Route element={<RequireAuth />}>
-          <Route element={<Layout />}>
-            <Route path="/dashboard" element={<DashboardPage />} />
-            <Route
-              path="/websites/:websiteId"
-              element={
-                <Suspense
-                  fallback={
-                    <div className="flex items-center gap-2 py-16 text-sm text-slate-500">
-                      <Spinner /> Loading console…
-                    </div>
-                  }
-                >
-                  <WebsiteConsolePage />
-                </Suspense>
-              }
-            />
+      <ToastProvider>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/register" element={<RegisterPage />} />
+          <Route element={<RequireAuth />}>
+            <Route element={<Layout />}>
+              <Route path="/dashboard" element={<DashboardPage />} />
+              <Route
+                path="/websites/:websiteId"
+                element={
+                  <Suspense
+                    fallback={
+                      <div className="flex items-center gap-2 py-16 text-sm text-slate-500">
+                        <Spinner /> Loading console…
+                      </div>
+                    }
+                  >
+                    <WebsiteConsolePage />
+                  </Suspense>
+                }
+              />
+            </Route>
           </Route>
-        </Route>
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
-      </Routes>
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        </Routes>
+      </ToastProvider>
     </AuthProvider>
   );
 }

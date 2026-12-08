@@ -23,6 +23,48 @@ export class ApiError extends Error {
   }
 }
 
+// ------------------------------------------------------------------ gateway connectivity
+
+/** Statuses a reverse proxy / load balancer in front of the gateway returns while the gateway is down. */
+const GATEWAY_DOWN_STATUSES = new Set([502, 503, 504]);
+
+type ConnectivityListener = (reachable: boolean) => void;
+const connectivityListeners = new Set<ConnectivityListener>();
+let gatewayReachable = true;
+
+/** Whether the last request reached backend-gateway (false after a network error or a 502/503/504). */
+export function isGatewayReachable(): boolean {
+  return gatewayReachable;
+}
+
+/** Subscribe to reachable/unreachable transitions. Returns the unsubscribe function. */
+export function onGatewayConnectivity(listener: ConnectivityListener): () => void {
+  connectivityListeners.add(listener);
+  return () => {
+    connectivityListeners.delete(listener);
+  };
+}
+
+function setGatewayReachable(reachable: boolean) {
+  if (reachable === gatewayReachable) return;
+  gatewayReachable = reachable;
+  connectivityListeners.forEach((l) => l(reachable));
+}
+
+/** Lightweight public probe used by the "gateway unreachable" banner to detect recovery. */
+export async function pingGateway(signal?: AbortSignal): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE_URL}/actuator/health`, { headers: { Accept: 'application/json' }, signal });
+    const ok = !GATEWAY_DOWN_STATUSES.has(res.status);
+    setGatewayReachable(ok);
+    return ok;
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') throw e;
+    setGatewayReachable(false);
+    return false;
+  }
+}
+
 type UnauthorizedHandler = () => void;
 let onUnauthorized: UnauthorizedHandler | null = null;
 
@@ -56,8 +98,11 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
     });
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
+    setGatewayReachable(false);
     throw new ApiError(0, `Cannot reach the gateway at ${API_BASE_URL}. Is backend-gateway running?`);
   }
+  // The gateway's own API never answers 502/503/504; those come from a proxy in front of a gateway that is down.
+  setGatewayReachable(!GATEWAY_DOWN_STATUSES.has(res.status));
 
   if (res.status === 401 && auth) {
     tokenStore.clear();
@@ -70,7 +115,10 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
     } catch {
       /* empty or non-JSON body */
     }
-    throw new ApiError(res.status, err.message || err.error || `Request failed (${res.status})`, err.fieldErrors);
+    const fallback = GATEWAY_DOWN_STATUSES.has(res.status)
+      ? `The gateway is temporarily unavailable (HTTP ${res.status}). Retrying automatically.`
+      : `Request failed (${res.status})`;
+    throw new ApiError(res.status, err.message || err.error || fallback, err.fieldErrors);
   }
   if (res.status === 204) return undefined as T;
   const text = await res.text();

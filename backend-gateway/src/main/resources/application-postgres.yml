@@ -1,5 +1,7 @@
-# Activate with: SPRING_PROFILES_ACTIVE=postgres
+# Production profile. Activate with: SPRING_PROFILES_ACTIVE=postgres
 # Expects a database created with: createdb smartlb
+#
+# Startup FAILS unless JWT_SECRET is set (no fallback here, on purpose):  openssl rand -base64 48
 spring:
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/smartlb}
@@ -8,4 +10,13 @@ spring:
     driver-class-name: org.postgresql.Driver
   h2:
     console:
-      enabled: false
+      enabled: false   # never expose the H2 console in production (not overridable by H2_CONSOLE_ENABLED)
+
+smartlb:
+  security:
+    # Production: refuse loopback, link-local and RFC-1918 backends so a tenant cannot make the gateway call
+    # internal services. Set SMARTLB_ALLOW_PRIVATE_BACKENDS=true only if your backend pools live in the same
+    # private network (VPC) as the gateway.
+    allow-private-backends: ${SMARTLB_ALLOW_PRIVATE_BACKENDS:false}
+    jwt:
+      secret: ${JWT_SECRET}

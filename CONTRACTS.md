@@ -1,6 +1,6 @@
 # SmartLB-AI — Locked Shared JSON Contracts
 
-**Status: LOCKED (v1.2).** Every component (backend servers, `backend-gateway`, `ml-engine`, dashboard) codes against
+**Status: LOCKED (v1.3).** Every component (backend servers, `backend-gateway`, `ml-engine`, dashboard) codes against
 these shapes. A breaking change requires a new version section here, not an in-place edit.
 
 | Version | Change |
@@ -8,6 +8,7 @@ these shapes. A breaking change requires a new version section here, not an in-p
 | v1 | Initial contracts |
 | v1.1 | Additive: optional `servers[].history` in `POST /score`; gateway timeouts and the health state machine (§4) documented |
 | v1.2 | Additive: reverse proxy behaviour, `X-SmartLB-*` headers and passive failures (§5); `GET /api/websites/{id}/traffic` (§6) |
+| v1.3 | Additive: backend URL (SSRF) policy (§5.1); hop-by-hop headers stripped from responses too, `PROXY_MAX_REQUEST_BODY` (§5) |
 
 General rules for all contracts:
 
@@ -241,11 +242,30 @@ Each routed request calls `MetricCollectionCoordinator.recordRoutedRequest(websi
 
 * Upstream URL: `server.baseUrl + rawPath + ("?" + rawQuery)`; method, headers and body forwarded as received.
   Hop-by-hop headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `TE`, `Upgrade`, `Proxy-*`, `Trailer`,
-  `Host`, `Content-Length`, `Expect`) are not copied. Redirects are returned to the client, not followed.
+  `Host`, `Content-Length`, `Expect`), plus any header named in `Connection`, are not copied, in either direction.
+  The backend's `Content-Length`/`Transfer-Encoding` are not copied either: the gateway frames the response body
+  itself. Redirects are returned to the client, not followed.
 * Added upstream: `X-Forwarded-For` (client IP appended to any existing value), `X-Forwarded-Host` (original
   `Host`, with port), `X-Forwarded-Proto` (`http`/`https`).
 * Limits (`smartlb.proxy.*`): connect timeout `2s`, read timeout `30s` (until response headers), request body
-  up to `10 MiB` (buffered so a retry can replay it; larger ⇒ `413`). The response body is streamed.
+  up to `10 MiB` (`PROXY_MAX_REQUEST_BODY`; buffered so a retry can replay it; larger ⇒ `413`). The response
+  body is streamed.
+
+### 5.1 Backend URL policy (SSRF guard)
+
+`BackendServer.baseUrl` hosts are resolved and every address is checked when a server is created or its `baseUrl`
+changes, and again before every health/metrics probe and every forward.
+
+| Addresses | `allow-private-backends=true` (dev, tests) | `false` (`postgres` profile) |
+|---|---|---|
+| `169.254.0.0/16`, `fd00:ec2::254` (cloud metadata), incl. IPv4-mapped forms | blocked | blocked |
+| `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `::`, `fe80::/10`, `10/8`, `172.16/12`, `192.168/16`, `fc00::/7`, `fec0::/10` | allowed | blocked |
+| everything else | allowed | allowed |
+
+* At registration a blocked URL is `400` with `fieldErrors.baseUrl` (§3). A host name that does not resolve yet is
+  accepted.
+* At probe time a blocked URL is a health failure (`"blocked by backend URL policy: ..."`); at forward time it is a
+  failed attempt (passive failure + retry), so a DNS record re-pointed at a blocked address never receives a request.
 
 ### Failure handling
 

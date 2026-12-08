@@ -36,6 +36,13 @@ public final class FakeHttpServer implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Map<String, Function<String, Response>> routes = new ConcurrentHashMap<>();
+    private final Map<String, RawHandler> rawRoutes = new ConcurrentHashMap<>();
+
+    /** Full control over one path's response (headers, chunked bodies...). */
+    @FunctionalInterface
+    public interface RawHandler {
+        void handle(HttpExchange exchange) throws IOException;
+    }
     private final Map<String, AtomicInteger> hits = new ConcurrentHashMap<>();
     private final Map<String, List<String>> bodies = new ConcurrentHashMap<>();
     private final Map<String, Captured> lastRequests = new ConcurrentHashMap<>();
@@ -91,6 +98,11 @@ public final class FakeHttpServer implements AutoCloseable {
         return this;
     }
 
+    public FakeHttpServer respondRaw(String path, RawHandler handler) {
+        rawRoutes.put(path, handler);
+        return this;
+    }
+
     public String url() {
         return "http://127.0.0.1:" + server.getAddress().getPort();
     }
@@ -124,6 +136,15 @@ public final class FakeHttpServer implements AutoCloseable {
         ex.getRequestHeaders().forEach((k, v) -> headers.put(k.toLowerCase(java.util.Locale.ROOT), List.copyOf(v)));
         lastRequests.put(path, new Captured(ex.getRequestMethod(), ex.getRequestURI().getRawQuery(), headers, body));
 
+        RawHandler raw = rawRoutes.get(path);
+        if (raw != null) {
+            try {
+                raw.handle(ex);
+            } finally {
+                ex.close();
+            }
+            return;
+        }
         Function<String, Response> route = routes.get(path);
         if (route == null) {
             route = routes.get("*"); // catch-all page handler

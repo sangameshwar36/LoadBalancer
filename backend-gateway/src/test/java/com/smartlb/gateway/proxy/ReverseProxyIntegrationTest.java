@@ -56,6 +56,7 @@ class ReverseProxyIntegrationTest {
                 () -> "jdbc:h2:mem:proxy-test;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
         r.add("smartlb.poller.request-threshold", () -> 1_000_000);
         r.add("smartlb.proxy.read-timeout", () -> "1s");
+        r.add("smartlb.proxy.max-request-body", () -> 4096);
     }
 
     @Autowired MockMvc mvc;
@@ -354,6 +355,72 @@ class ReverseProxyIntegrationTest {
         b.respond("/page", 200, "<p>hi</p>");
         mvc.perform(head("/page").header("Host", host)).andExpect(status().isOk());
         assertThat(b.lastRequest("/page").method()).isEqualTo("HEAD");
+    }
+
+    @Test
+    void stripsHopByHopHeadersBothWaysAndRelaysChunkedResponses() throws Exception {
+        String token = register();
+        String host = randomHost();
+        String site = createWebsite(token, host, "AI_WEIGHTED");
+        FakeHttpServer b = start().respondRaw("/stream", ex -> {
+            ex.getRequestBody().readAllBytes();
+            ex.getResponseHeaders().add("Content-Type", "text/plain");
+            ex.getResponseHeaders().add("Keep-Alive", "timeout=5");
+            ex.getResponseHeaders().add("Proxy-Authenticate", "Basic");
+            ex.getResponseHeaders().add("Connection", "X-Backend-Internal");
+            ex.getResponseHeaders().add("X-Backend-Internal", "secret");
+            ex.getResponseHeaders().add("X-Backend-Header", "kept");
+            ex.sendResponseHeaders(200, 0); // length 0 = Transfer-Encoding: chunked
+            try (var os = ex.getResponseBody()) {
+                for (int i = 0; i < 50; i++) {
+                    os.write(("chunk-" + i + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    os.flush();
+                }
+            }
+        });
+        setServer(addServer(token, site, "Server-1", b.url()), 70, ServerStatus.HEALTHY);
+
+        MvcResult r = mvc.perform(post("/stream").header("Host", host)
+                        .header("Connection", "keep-alive, X-Client-Hop")
+                        .header("Keep-Alive", "timeout=30")
+                        .header("Proxy-Authorization", "Basic c2VjcmV0")
+                        .header("X-Client-Hop", "drop-me")
+                        .header("X-Custom", "kept")
+                        .content("payload"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Backend-Header", "kept"))
+                .andExpect(header().doesNotExist("Transfer-Encoding"))
+                .andExpect(header().doesNotExist("Keep-Alive"))
+                .andExpect(header().doesNotExist("Connection"))
+                .andExpect(header().doesNotExist("Proxy-Authenticate"))
+                .andExpect(header().doesNotExist("X-Backend-Internal"))
+                .andReturn();
+        String body = r.getResponse().getContentAsString();
+        assertThat(body).startsWith("chunk-0\n").endsWith("chunk-49\n");
+        assertThat(body.lines()).hasSize(50);
+
+        FakeHttpServer.Captured req = b.lastRequest("/stream");
+        assertThat(req.body()).isEqualTo("payload");
+        assertThat(req.header("X-Custom")).isEqualTo("kept");
+        assertThat(req.header("Proxy-Authorization")).isNull();
+        assertThat(req.header("Keep-Alive")).isNull();
+        assertThat(req.header("X-Client-Hop")).isNull();
+        assertThat(req.header("Transfer-Encoding")).isNull();
+    }
+
+    @Test
+    void requestBodyOverTheLimitIs413AndNeverForwarded() throws Exception {
+        String token = register();
+        String host = randomHost();
+        String site = createWebsite(token, host, "AI_WEIGHTED");
+        FakeHttpServer b = page("Server-1");
+        setServer(addServer(token, site, "Server-1", b.url()), 70, ServerStatus.HEALTHY);
+
+        mvc.perform(post("/upload").header("Host", host).content(new byte[4097]))
+                .andExpect(status().isPayloadTooLarge())
+                .andExpect(jsonPath("$.message").value("Request body exceeds 4096 bytes"));
+        mvc.perform(post("/upload").header("Host", host).content(new byte[4096])).andExpect(status().isOk());
+        assertThat(b.hits("/upload")).isEqualTo(1);
     }
 
     @Test

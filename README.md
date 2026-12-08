@@ -4,14 +4,131 @@ Multi-tenant, AI-powered **Load-Balancer-as-a-Service**. Customers sign in, regi
 `Host` header), attach a pool of backend servers to each, and an ML scoring engine weights traffic using live
 server metrics.
 
-| Component | Stack | Port | Status |
-|---|---|---|---|
-| `backend-gateway/` | Java 17, Spring Boot 3.3, Spring Security + JWT, JPA (H2 file DB / PostgreSQL) | `8080` | Auth, website & server pool APIs, metric poller + health monitor, Host-header reverse proxy with AI routing and failover |
-| `ml-engine/` | Python 3.11, FastAPI | `8000` | Multi-factor `/score` (overload/latency penalties, trend awareness, softmax weights) |
-| `demo-backend/` | Python 3 standard library | `9001`+ | Stand-in college server: 5 pages, `/health`, `/metrics`, `/simulate/*` |
-| `frontend/` | Vite + React 19 + TypeScript + Tailwind CSS 4, Recharts | `5173` | Customer dashboard: login/register, websites, live load balancer console with traffic and history charts |
+## Contents
 
-Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
+1. [System architecture](#system-architecture)
+2. [Request & AI scoring lifecycle](#request--ai-scoring-lifecycle)
+3. [Quick start (local)](#quick-start) and [live demo](#live-demo-walkthrough)
+4. [Production security](#production-security)
+5. [Cloud deployment guide](#cloud-deployment-guide) (Docker Compose + PostgreSQL + your own domain)
+6. [Component reference](#layout): gateway API, poller, proxy, dashboard, ml-engine
+7. [Tests](#tests-all-components)
+
+## System architecture
+
+```mermaid
+flowchart LR
+    V["Website visitors<br/>Host: www.example-college.edu"] -->|HTTPS| C
+    U["Customer (browser)"] -->|HTTPS| C
+    C["Caddy (TLS, prod only)"] -->|"app.example.com"| F["frontend<br/>React console :5173 / nginx :80"]
+    C -->|"api.example.com + customer hosts"| G
+    U -. "JSON API + JWT" .-> G
+
+    subgraph G["backend-gateway :8080 (Spring Boot)"]
+      direction TB
+      RP["ReverseProxyFilter<br/>Host → website → backend<br/>failover + X-SmartLB-* headers"]
+      API["REST API<br/>/api/auth, /api/websites, /metrics, /traffic"]
+      POL["Metric poller + health monitor<br/>5 s / 100-request trigger, EMA, circuit breaker"]
+      SSRF["BackendUrlPolicy<br/>SSRF guard"]
+    end
+
+    G <-->|JPA| DB[("H2 file DB (dev)<br/>PostgreSQL (prod)")]
+    POL -->|"POST /score (1.5 s)"| ML["ml-engine :8000<br/>FastAPI multi-factor scorer"]
+    POL -->|"GET /health, /metrics"| P
+    RP -->|"proxied traffic"| P
+
+    subgraph P["Multi-tenant backend pools"]
+      direction TB
+      P1["Customer A: Server-1..3<br/>(e.g. 127.0.0.1:9001-9003 in dev)"]
+      P2["Customer B: its own pool"]
+    end
+```
+
+The same picture in plain text:
+
+```
+                      ┌──────────────────────────── backend-gateway :8080 ───────────────────────────┐
+ Visitors ─ Host: ──► │ ReverseProxyFilter ──► AI_WEIGHTED / ROUND_ROBIN pick ──► forward + 1 retry  │ ──► Backend pool (tenant A)
+ site.example.edu     │        ▲                                                                     │      Server-1 / -2 / -3
+                      │        │ aiScore, status                                                     │
+ Dashboard ─ JWT ───► │ REST API (/api/**) ◄──► H2 (dev) / PostgreSQL (prod)                         │ ──► Backend pool (tenant B)
+ (React :5173)        │        ▲                                                                     │
+                      │ Poller: GET /health + /metrics ──► EMA ──► POST /score ──► ml-engine :8000   │
+                      └──────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Component | Stack | Port | Responsibility |
+|---|---|---|---|
+| `backend-gateway/` | Java 17, Spring Boot 3.3, Spring Security + JWT, JPA (H2 file DB / PostgreSQL) | `8080` | Auth, website & server pool APIs, metric poller + health monitor, Host-header reverse proxy with AI routing and failover, SSRF guard |
+| `ml-engine/` | Python 3.11, FastAPI | `8000` | Multi-factor `/score` (overload/latency penalties, trend awareness, softmax weights) |
+| `frontend/` | Vite + React 19 + TypeScript + Tailwind CSS 4, Recharts | `5173` | Customer console: login/register, websites, live pool, traffic and history charts |
+| `demo-backend/` | Python 3 standard library | `9001`+ | Stand-in college server: 5 pages, `/health`, `/metrics`, `/simulate/*` |
+| `deploy/` + `docker-compose.prod.yml` | Caddy 2, PostgreSQL 16 | `80`/`443` | Production overlay: automatic HTTPS, database, only Caddy exposed |
+
+Multi-tenancy: every API call is scoped to the JWT's customer, so another customer's website or server id is a
+`404`. Each website owns its own backend pool and is matched by its `Host` header (`domainHost`, unique across the
+platform). Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
+
+## Request & AI scoring lifecycle
+
+Two loops run side by side: the **scoring loop** keeps every server's `aiScore` fresh, and the **request path**
+uses the latest scores for each visitor request.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Visitor browser
+    participant G as backend-gateway
+    participant S as Backend servers
+    participant M as ml-engine
+    Note over G: Scoring loop: every 5 s, or after 100 routed requests (≥ 1 s apart)
+    G->>S: GET /health (1.5 s), then GET /metrics (2 s) if healthy
+    G->>G: circuit breaker (3 failures → CIRCUIT_OPEN), EMA 0.7·new + 0.3·prev
+    G->>M: POST /score: smoothed metrics + last 5 raw samples
+    M-->>G: score 0-100 + softmax weight per server
+    G->>G: store aiScore, HEALTHY / DEGRADED
+    Note over B,S: Request path
+    B->>G: GET /admissions (Host: sample-clg.local)
+    G->>G: Host → website → routable servers → weighted pick by aiScore
+    G->>S: forward (hop-by-hop headers stripped, X-Forwarded-* added)
+    alt connection error, timeout or 502/503/504
+        G->>G: passive failure (counts toward the circuit breaker)
+        G->>S: retry once on the next-best server
+    end
+    S-->>G: response (streamed)
+    G-->>B: response + X-SmartLB-Target-Server / -Server-Score / -Retried
+```
+
+1. **Hybrid poller.** `MetricCollectionCoordinator` starts a poll cycle per website every **5 s**
+   (`@Scheduled(fixedDelay)`) *and* whenever the proxy has routed **100 requests** to that website since the last
+   cycle, so a sudden traffic spike is re-scored within seconds rather than at the next tick. Traffic-triggered
+   cycles are debounced to one per second per website, and cycles of one website never overlap.
+2. **Probe.** Every server is probed in parallel: `GET /health` (any `2xx`, 1 500 ms), then `GET /metrics`
+   (2 000 ms) only if healthy. The URL is re-checked against the SSRF policy before each probe.
+3. **Circuit breaker.** Each failed health check (or passive proxy failure) increments `consecutiveFailures`.
+   1-2 failures make a server `DEGRADED`; the **3rd** opens the circuit (`CIRCUIT_OPEN`, `aiScore` 0, no traffic).
+   Open servers keep being health-checked every cycle and one passing check closes the circuit.
+4. **EMA smoothing.** Each raw sample is stored in `ServerMetricLog` (kept 24 h) and folded into an exponential
+   moving average, `0.7 × new + 0.3 × previous`, so one noisy sample cannot swing routing but a real slowdown shows
+   up within one or two cycles.
+5. **ML scoring.** The pool's smoothed metrics plus the last 5 raw samples go to ml-engine `POST /score`.
+   `score = 100 × base × overload × latency × errors × failures × trend`:
+   * *base*: weighted CPU headroom (30 %), latency `1/(1+(ms/250)²)` (30 %), memory headroom (15 %),
+     errors `e^(-10·rate)` (15 %), in-flight requests (10 %);
+   * **non-linear overload penalties**: `e^(-0.3·(pct-85))` above 85 % CPU or memory (95 % CPU scores under 10
+     however fast the server is), quadratic latency decay above 500 ms, `(1-rate)³` for errors, `0.85^n` for
+     recent failures, and a trend penalty when latency spikes 1.5× above its recent median or CPU climbs 15+ points;
+   * **softmax routing weights** over routable servers (temperature 12) are returned with each score.
+   If ml-engine is down or slow (> 1.5 s), `LocalFallbackScorer` scores the pool in-process, so routing never stops.
+6. **Routing.** For each visitor request the proxy resolves the website from the `Host` header and picks among
+   `HEALTHY`/`DEGRADED` servers: `AI_WEIGHTED` is a weighted random pick proportional to `aiScore`
+   (80 / 50 / 20 ⇒ ~53 % / 33 % / 13 %), which favours the best server without herding every request onto it;
+   `ROUND_ROBIN` rotates in name order.
+7. **Transparent retry.** A connection error, timeout or `502`/`503`/`504` counts as a passive failure and the
+   request is replayed once on the next-best server (the body is buffered up to `PROXY_MAX_REQUEST_BODY`), so the
+   visitor still gets a `200` and sees `X-SmartLB-Retried: true`.
+8. **Observe.** Every response carries `X-SmartLB-Website`, `X-SmartLB-Target-Server` and `X-SmartLB-Server-Score`;
+   the dashboard polls `/metrics/latest`, `/metrics/history` and `/traffic` every 5 s.
 
 ## Quick Start
 
@@ -59,7 +176,8 @@ Inside Docker the gateway reaches backend servers through the host, so register 
 `http://host.docker.internal:<port>` (`python3 scripts/demo_traffic.py --backend-host host.docker.internal`
 does that for the sample site). The dashboard image is static nginx with the gateway URL baked in at build time:
 build with `VITE_API_BASE_URL=https://gateway.example.com docker compose build frontend` for a cloud host, and set
-`JWT_SECRET` on the gateway (see `docker-compose.yml`).
+`JWT_SECRET` on the gateway (see `docker-compose.yml`). For a real server with PostgreSQL and HTTPS on your own
+domain, use the production overlay: [Cloud deployment guide](#cloud-deployment-guide).
 
 ## Live Demo Walkthrough
 
@@ -96,6 +214,138 @@ Useful options: `--rps 20`, `--duration 45`, `--chaos-delay-ms 3000`, `--chaos-s
 `--no-setup` (never create the account or website). Without `--chaos` it runs steady traffic for 30 s.
 `python3 scripts/demo_traffic.py --help` lists everything. Ctrl+C stops it and always resets Server-1.
 
+## Production security
+
+| Guard | Default (dev / tests) | `postgres` profile (production) |
+|---|---|---|
+| **SSRF guard for backend `baseUrl`s** (`smartlb.security.allow-private-backends`) | `true`: loopback / private backends allowed so `http://127.0.0.1:9001-9003` works | `false`: loopback (`127.0.0.0/8`, `::1`), link-local, RFC-1918 (`10/8`, `172.16/12`, `192.168/16`), IPv6 unique-local and `0.0.0.0` are rejected with `400` |
+| Cloud metadata endpoints (`169.254.0.0/16`, `fd00:ec2::254`, also as IPv4-mapped IPv6) | always blocked | always blocked |
+| JWT signing key | dev key in `application.yml` (override with `JWT_SECRET`) | `${JWT_SECRET}` with **no fallback**: startup fails with a clear message if it is missing |
+| H2 console | on (`H2_CONSOLE_ENABLED`) | off, not overridable |
+| Proxy request body | 10 MiB (`PROXY_MAX_REQUEST_BODY`), larger is `413` before anything is forwarded | same; Caddy enforces the same limit in front |
+| Request headers | 16 KB total (`server.max-http-request-header-size`) | same |
+
+How the SSRF guard works (`security/BackendUrlPolicy`):
+
+* Host names are resolved and **every** address is checked, so `http://localhost`, a public name pointing at
+  `10.x`, or `http://[::ffff:169.254.169.254]` are all caught.
+* The check runs when a server is added or its `baseUrl` changes (`400`, `fieldErrors.baseUrl`), **and again
+  before every health probe and every proxied request**. A DNS record re-pointed at a blocked address after
+  registration (DNS rebinding) therefore only produces health failures and an open circuit, never a request.
+* Redirects are never followed by the prober or the proxy, so a backend cannot bounce the gateway elsewhere.
+* Set `SMARTLB_ALLOW_PRIVATE_BACKENDS=true` in production only when your backend pools really are in the same
+  private network (VPC) as the gateway.
+
+Proxy header hygiene (`proxy/ProxyForwarder`): hop-by-hop headers (`Connection`, `Keep-Alive`,
+`Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Proxy-Authorization`, `Proxy-Authenticate`, `Proxy-Connection`)
+and any header named in `Connection` are stripped in **both directions**. `Content-Length`/`Transfer-Encoding` are
+never copied verbatim: the gateway re-frames the body itself, so a chunked backend response can never conflict with
+a declared length. `X-SmartLB-*` headers sent by a backend are dropped (only the gateway sets them), and `X-Forwarded-For/-Host/-Proto`
+are always set by the gateway.
+
+## Cloud deployment guide
+
+This deploys the whole stack on one Linux VM (AWS EC2, GCP Compute Engine, Azure VM, DigitalOcean, Hetzner...)
+with Docker Compose, PostgreSQL and automatic HTTPS for three kinds of hostnames:
+
+| Hostname (example) | Serves |
+|---|---|
+| `app.example.com` | the customer dashboard |
+| `api.example.com` | the gateway's management API (the dashboard calls it) |
+| `www.example-college.edu` | a customer website, load-balanced by SmartLB-AI |
+
+### 1. Create the VM
+
+* Ubuntu 24.04 LTS, **2 vCPU / 4 GB RAM** is comfortable (the gateway JVM takes ~512 MB-1 GB).
+* Give it a **static public IP** (Elastic IP, reserved static address, floating IP).
+* Firewall / security group: allow inbound **22** (from your IP only), **80** and **443** (TCP, and UDP 443 for
+  HTTP/3). Nothing else: the gateway, ml-engine, dashboard and PostgreSQL are not published.
+
+### 2. Point DNS at the VM
+
+At your DNS provider create records pointing at the VM's public IP:
+
+```
+app.example.com.          A      203.0.113.10
+api.example.com.          A      203.0.113.10
+www.example-college.edu.  A      203.0.113.10     ; or CNAME to api.example.com
+```
+
+For a customer's apex domain (`example-college.edu` without `www`) use an `A` record (or your provider's
+ALIAS/ANAME). Check propagation with `dig +short app.example.com` before continuing: Caddy can only obtain a
+certificate once the name resolves to this VM.
+
+### 3. Install Docker and get the code
+
+```bash
+ssh ubuntu@203.0.113.10
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER && newgrp docker
+docker compose version          # needs v2.24 or newer
+git clone https://github.com/sangameshwar36/LoadBalancer.git smartlb && cd smartlb
+```
+
+### 4. Configure secrets and domains
+
+```bash
+cp deploy/prod.env.example .env
+sed -i "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -base64 48)|" .env
+sed -i "s|^DB_PASSWORD=.*|DB_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=')|" .env
+nano .env                       # set APP_DOMAIN, API_DOMAIN, SITE_DOMAINS, ACME_EMAIL
+chmod 600 .env
+```
+
+`.env` is git-ignored. `docker compose` refuses to start if any required value is missing.
+
+### 5. Start the stack
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+docker compose -f docker-compose.yml -f docker-compose.prod.yml ps        # all services healthy / running
+docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f caddy backend-gateway
+```
+
+The production overlay (`docker-compose.prod.yml`) adds PostgreSQL 16 with a named volume, runs the gateway with
+`SPRING_PROFILES_ACTIVE=postgres` (JWT secret required, H2 console off, SSRF guard strict), builds the dashboard
+with `VITE_API_BASE_URL=https://$API_DOMAIN`, sets `CORS_ALLOWED_ORIGINS=https://$APP_DOMAIN`, removes every
+published port except Caddy's, and starts Caddy with [`deploy/Caddyfile`](deploy/Caddyfile), which obtains and
+renews Let's Encrypt certificates automatically. Caddy passes the `Host` header through unchanged, which is what
+the gateway routes on.
+
+Verify:
+
+```bash
+curl -s https://api.example.com/actuator/health          # {"status":"UP"}
+curl -sI https://app.example.com | head -1                 # HTTP/2 200
+```
+
+### 6. Onboard a customer website
+
+1. Open `https://app.example.com`, register an account and **Register website** with `domainHost`
+   `www.example-college.edu` (exactly as listed in `SITE_DOMAINS`).
+2. Add the customer's backend servers by their **public** URLs, e.g. `https://origin1.example-college.edu`.
+   Private/loopback addresses are rejected with `400` unless you set `SMARTLB_ALLOW_PRIVATE_BACKENDS=true`.
+   Each backend must expose `GET /health` and `GET /metrics` ([CONTRACTS.md §1](CONTRACTS.md)).
+3. Browse `https://www.example-college.edu`: the response headers show `X-SmartLB-Target-Server` and
+   `X-SmartLB-Server-Score`, and the console shows the traffic split live.
+
+To add another customer domain later: create its DNS record, append it to `SITE_DOMAINS` in `.env`, and run
+`docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d caddy`.
+
+### 7. Operate
+
+| Task | Command |
+|---|---|
+| Upgrade | `git pull && docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d` |
+| Back up the database | `docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres pg_dump -U smartlb smartlb \| gzip > smartlb-$(date +%F).sql.gz` |
+| Restore | `gunzip -c backup.sql.gz \| docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres psql -U smartlb smartlb` |
+| Rotate `JWT_SECRET` | edit `.env`, `up -d backend-gateway` (everyone signs in again) |
+| Stop | `docker compose -f docker-compose.yml -f docker-compose.prod.yml down` (add `-v` only to delete the data) |
+
+Tip: `alias dc='docker compose -f docker-compose.yml -f docker-compose.prod.yml'` shortens all of the above.
+Traffic counters are in memory and reset when the gateway restarts; scores, pools and metric history are in
+PostgreSQL. A single gateway instance is the supported topology (poller state and counters are per-process).
+
 ## Layout
 
 ```
@@ -120,7 +370,7 @@ Useful options: `--rps 20`, `--duration 45`, `--chaos-delay-ms 3000`, `--chaos-s
 │       │   ├── domain/               # Customer, Website, BackendServer, ServerMetricLog, enums
 │       │   ├── repository/           # Spring Data JPA repositories
 │       │   └── security/             # JwtService, JwtAuthenticationFilter, principal, entry point
-│       ├── main/resources/           # application.yml, application-postgres.yml
+│       ├── main/resources/           # application.yml, application-postgres.yml (production)
 │       └── test/                     # MockMvc integration tests (in-memory H2)
 ├── ml-engine/
 │   ├── requirements.txt
@@ -129,7 +379,9 @@ Useful options: `--rps 20`, `--duration 45`, `--chaos-delay-ms 3000`, `--chaos-s
 ├── demo-backend/                     # server.py (fake college server), show_scores.py (table printer)
 ├── frontend/                         # Vite dashboard (see frontend/README.md)
 ├── scripts/                          # start-local.sh, stop-local.sh, demo_traffic.py
-└── docker-compose.yml                # containerized stack (each service has its own Dockerfile)
+├── deploy/                           # Caddyfile, prod.env.example (production overlay inputs)
+├── docker-compose.yml                # containerized stack (each service has its own Dockerfile)
+└── docker-compose.prod.yml           # production overlay: PostgreSQL, postgres profile, Caddy HTTPS
 ```
 
 ## Data model
@@ -170,9 +422,10 @@ H2 console: <http://localhost:8080/h2-console>, JDBC URL
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `JWT_SECRET` | dev key in `application.yml` | Base64 HMAC key, ≥ 256 bits. **Set it outside local dev:** `openssl rand -base64 48` |
+| `JWT_SECRET` | dev key in `application.yml`; **required** (no default) with the `postgres` profile | Base64 HMAC key, ≥ 256 bits: `openssl rand -base64 48` |
 | `JWT_EXPIRATION` | `24h` | Token lifetime |
-| `SPRING_PROFILES_ACTIVE` | – | `postgres` switches to PostgreSQL |
+| `SPRING_PROFILES_ACTIVE` | – | `postgres` = production profile: PostgreSQL, JWT secret required, H2 console off, strict SSRF guard |
+| `SMARTLB_ALLOW_PRIVATE_BACKENDS` | `true` (`false` with `postgres`) | Allow loopback / private-network backend `baseUrl`s. Cloud metadata IPs are always refused |
 | `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | H2 file DB | Datasource override |
 | `ML_ENGINE_URL` | `http://127.0.0.1:8000` | ml-engine base URL |
 | `ML_ENGINE_TIMEOUT` | `1500ms` | `POST /score` timeout before local fallback |
@@ -180,13 +433,14 @@ H2 console: <http://localhost:8080/h2-console>, JDBC URL
 | `POLLER_INTERVAL_MS` | `5000` | Fixed delay between scheduled poll ticks |
 | `PROXY_CONNECT_TIMEOUT` | `2s` | Backend connect timeout before failover |
 | `PROXY_READ_TIMEOUT` | `30s` | Time allowed until a backend's response headers before failover |
+| `PROXY_MAX_REQUEST_BODY` | `10485760` (10 MiB) | Largest proxied request body in bytes; larger is `413` |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Dashboard origin(s), comma-separated |
-| `H2_CONSOLE_ENABLED` | `true` | Disable outside local dev |
+| `H2_CONSOLE_ENABLED` | `true` | Local dev only; always off with the `postgres` profile |
 
 Switch to PostgreSQL:
 
 ```bash
-SPRING_PROFILES_ACTIVE=postgres DB_URL=jdbc:postgresql://localhost:5432/smartlb DB_USERNAME=smartlb DB_PASSWORD=smartlb mvn spring-boot:run
+SPRING_PROFILES_ACTIVE=postgres JWT_SECRET=$(openssl rand -base64 48) DB_URL=jdbc:postgresql://localhost:5432/smartlb DB_USERNAME=smartlb DB_PASSWORD=smartlb mvn spring-boot:run
 ```
 
 ### Try the auth API
@@ -440,11 +694,13 @@ To remove the entry later, delete the `sample-clg.local` line from `/etc/hosts`.
 Tokens are HS256, `sub` = customer UUID, plus `email`, `role`, `iss=smartlb-gateway`. Each request re-loads the
 customer, so a deleted account's token stops working at once.
 
-### Tests
+### Gateway tests
 
 ```bash
 cd backend-gateway && mvn test
 ```
+
+All three suites are listed under [Tests (all components)](#tests-all-components).
 
 ## Run the dashboard
 
@@ -479,3 +735,14 @@ OpenAPI docs: <http://127.0.0.1:8000/docs>. Tests: `cd ml-engine && pytest -q`.
 * **trend:** small extra penalty when latency spikes above 1.5× its recent median or CPU climbs 15+ points
   above its recent mean (uses the optional `history`).
 * **weights:** softmax over routable servers' scores (temperature 12). `DOWN`/`CIRCUIT_OPEN` get score 0 and weight 0.
+
+## Tests (all components)
+
+| Component | Command | What it covers |
+|---|---|---|
+| backend-gateway | `cd backend-gateway && mvn test` | 133 tests: auth, tenant isolation, pool API, poller/EMA/circuit breaker, ml-engine fallback, reverse proxy (routing, failover, hop-by-hop headers, chunked responses, 413), SSRF guard in both modes |
+| ml-engine | `cd ml-engine && .venv/bin/python -m pytest -q` | 21 tests: scoring factors, overload penalties, trend detection, softmax weights, API contract |
+| frontend | `cd frontend && npm test` (and `npm run build`) | 26 tests: API client, auth flow, gateway-unreachable banner and reconnect, toasts, empty states, charts data |
+
+End-to-end check of the local workflow: `scripts/start-local.sh --with-demo-backends`, then
+`python3 scripts/demo_traffic.py --chaos` (see [Live Demo Walkthrough](#live-demo-walkthrough)).

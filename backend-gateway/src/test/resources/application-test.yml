@@ -6,6 +6,8 @@ spring:
       ddl-auto: create-drop
 
 smartlb:
+  security:
+    allow-private-backends: true   # FakeHttpServer backends listen on 127.0.0.1
   poller:
     enabled: false              # tests drive cycles explicitly
     min-request-trigger-gap: 0s

@@ -8,8 +8,9 @@
 # (scripts/demo_traffic.py --backend-host host.docker.internal does that for the sample site). That works the same
 # for servers started by the "demo" profile (published on the host) and for servers you run yourself.
 #
-# For a cloud deployment set JWT_SECRET (openssl rand -base64 48) in the gateway's environment, and build the
-# dashboard with VITE_API_BASE_URL pointing at the gateway's public URL.
+# This file is the local / demo stack (H2, private backends allowed). For a cloud deployment with PostgreSQL,
+# HTTPS and your own domain, add the production overlay (see README.md, "Cloud deployment guide"):
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
 
 name: smartlb-ai
 

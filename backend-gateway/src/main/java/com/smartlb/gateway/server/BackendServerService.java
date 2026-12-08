@@ -8,6 +8,7 @@ import com.smartlb.gateway.domain.BackendServer;
 import com.smartlb.gateway.domain.Website;
 import com.smartlb.gateway.repository.BackendServerRepository;
 import com.smartlb.gateway.repository.ServerMetricLogRepository;
+import com.smartlb.gateway.security.BackendUrlPolicy;
 import com.smartlb.gateway.security.CurrentCustomer;
 import com.smartlb.gateway.server.dto.BackendServerResponse;
 import com.smartlb.gateway.server.dto.CreateBackendServerRequest;
@@ -38,6 +39,7 @@ public class BackendServerService {
     private final ServerMetricLogRepository metricLogRepository;
     private final WebsiteService websiteService;
     private final CurrentCustomer currentCustomer;
+    private final BackendUrlPolicy urlPolicy;
 
     @Transactional
     public BackendServerResponse add(UUID websiteId, CreateBackendServerRequest req) {
@@ -48,6 +50,7 @@ public class BackendServerService {
                     "A website pool can hold at most " + MAX_SERVERS_PER_WEBSITE + " backend servers");
         }
         String baseUrl = UrlNormalizer.normalizeBaseUrl(req.baseUrl(), "baseUrl");
+        urlPolicy.validate(baseUrl, "baseUrl"); // SSRF guard: 400 for metadata / disallowed private addresses
         if (serverRepository.existsByWebsiteIdAndBaseUrl(website.getId(), baseUrl)) {
             throw new ConflictException("baseUrl", DUPLICATE_URL);
         }
@@ -87,6 +90,7 @@ public class BackendServerService {
         }
         if (req.baseUrl() != null) {
             String baseUrl = UrlNormalizer.normalizeBaseUrl(req.baseUrl(), "baseUrl");
+            urlPolicy.validate(baseUrl, "baseUrl");
             if (!baseUrl.equals(server.getBaseUrl())) {
                 if (serverRepository.existsByWebsiteIdAndBaseUrlAndIdNot(websiteId, baseUrl, serverId)) {
                     throw new ConflictException("baseUrl", DUPLICATE_URL);
