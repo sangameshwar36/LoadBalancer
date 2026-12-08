@@ -19,6 +19,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -83,9 +84,10 @@ public class ServerPollerService {
         }
 
         List<ProbeResult> probes = probeAll(targets);
-        ScoreRequest scoreRequest = tx.execute(s -> applyProbes(websiteId, probes));
+        Map<UUID, Long> sampleIds = new HashMap<>();
+        ScoreRequest scoreRequest = tx.execute(s -> applyProbes(websiteId, probes, sampleIds));
         ScoringOutcome outcome = scoringClient.score(scoreRequest);
-        int[] counts = tx.execute(s -> applyScores(websiteId, outcome));
+        int[] counts = tx.execute(s -> applyScores(websiteId, outcome, sampleIds));
 
         PollCycleResult result = new PollCycleResult(websiteId, trigger, startedAt, elapsedMs(t0),
                 targets.size(), counts[0], counts[1], counts[2], outcome.source(), outcome.modelVersion());
@@ -113,7 +115,8 @@ public class ServerPollerService {
 
     // ------------------------------------------------------------------ phase 3: health + metrics
 
-    private ScoreRequest applyProbes(UUID websiteId, List<ProbeResult> probes) {
+    /** @param sampleIds filled with server id -> id of the {@link ServerMetricLog} row stored this cycle */
+    private ScoreRequest applyProbes(UUID websiteId, List<ProbeResult> probes, Map<UUID, Long> sampleIds) {
         Map<UUID, BackendServer> servers = loadPool(websiteId);
 
         for (ProbeResult r : probes) {
@@ -144,7 +147,7 @@ public class ServerPollerService {
                 UUID id = server.getId();
                 smoother.update(id, server.getBaseUrl(), r.metrics(),
                         () -> metricLogRepository.findFirstByBackendServerIdOrderByRecordedAtDesc(id));
-                metricLogRepository.save(toLog(server, r.metrics()));
+                sampleIds.put(id, metricLogRepository.save(toLog(server, r.metrics())).getId());
             } else if (r.metricsError() != null) {
                 log.debug("Metrics fetch failed for {} ({}): {}", server.getServerName(), server.getBaseUrl(),
                         r.metricsError());
@@ -186,7 +189,7 @@ public class ServerPollerService {
     // ------------------------------------------------------------------ phase 5: scores
 
     /** @return {healthy, degraded, unavailable} */
-    private int[] applyScores(UUID websiteId, ScoringOutcome outcome) {
+    private int[] applyScores(UUID websiteId, ScoringOutcome outcome, Map<UUID, Long> sampleIds) {
         int healthy = 0, degraded = 0, unavailable = 0;
         for (BackendServer server : loadPool(websiteId).values()) {
             if (!server.getStatus().isRoutable()) {
@@ -202,6 +205,10 @@ public class ServerPollerService {
                 } else if (r.recommendedStatus() != null && r.recommendedStatus().isRoutable()) {
                     server.setStatus(r.recommendedStatus()); // ml-engine decides HEALTHY vs DEGRADED only
                 }
+            }
+            Long sampleId = sampleIds.get(server.getId());
+            if (sampleId != null) { // stamp this cycle's sample so history can chart the score over time
+                metricLogRepository.findById(sampleId).ifPresent(l -> l.setAiScore(server.getAiScore()));
             }
             if (server.getStatus() == ServerStatus.HEALTHY) {
                 healthy++;

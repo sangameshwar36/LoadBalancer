@@ -9,7 +9,7 @@ server metrics.
 | `backend-gateway/` | Java 17, Spring Boot 3.3, Spring Security + JWT, JPA (H2 file DB / PostgreSQL) | `8080` | Auth, website & server pool APIs, metric poller + health monitor, Host-header reverse proxy with AI routing and failover |
 | `ml-engine/` | Python 3.11, FastAPI | `8000` | Multi-factor `/score` (overload/latency penalties, trend awareness, softmax weights) |
 | `demo-backend/` | Python 3 standard library | `9001`+ | Stand-in college server: 5 pages, `/health`, `/metrics`, `/simulate/*` |
-| `frontend/` | Vite + React (later) | `5173` | Placeholder |
+| `frontend/` | Vite + React 19 + TypeScript + Tailwind CSS 4, Recharts | `5173` | Customer dashboard: login/register, websites, live load balancer console with traffic and history charts |
 
 Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
 
@@ -44,7 +44,7 @@ Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
 │   ├── app/                          # main.py (FastAPI), schemas.py, scorer.py
 │   └── tests/
 ├── demo-backend/                     # server.py (fake college server), show_scores.py (table printer)
-└── frontend/README.md
+└── frontend/                         # Vite dashboard (see frontend/README.md)
 ```
 
 ## Data model
@@ -95,7 +95,7 @@ H2 console: <http://localhost:8080/h2-console>, JDBC URL
 | `POLLER_INTERVAL_MS` | `5000` | Fixed delay between scheduled poll ticks |
 | `PROXY_CONNECT_TIMEOUT` | `2s` | Backend connect timeout before failover |
 | `PROXY_READ_TIMEOUT` | `30s` | Time allowed until a backend's response headers before failover |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Dashboard origin(s) |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Dashboard origin(s), comma-separated |
 | `H2_CONSOLE_ENABLED` | `true` | Disable outside local dev |
 
 Switch to PostgreSQL:
@@ -224,7 +224,7 @@ every 10 minutes.
 | Method & path | Returns |
 |---|---|
 | `GET /api/websites/{websiteId}/metrics/latest` | each server's `status`, `aiScore`, `consecutiveFailures`, `lastCheckedAt`, smoothed `metrics` |
-| `GET /api/websites/{websiteId}/metrics/history?limit=50` | per server, the last `limit` (1–500) raw samples, oldest first |
+| `GET /api/websites/{websiteId}/metrics/history?limit=50` | per server, the last `limit` (1–500) raw samples, oldest first; each sample's `aiScore` is the score its poll cycle assigned (`null` for rows stored before scoring) |
 | `POST /api/websites/{websiteId}/poll-now` | runs a cycle immediately; returns its summary (`scoringSource` `ML_ENGINE`/`FALLBACK`) and the latest view |
 
 All three are tenant-scoped like the rest of `/api/websites` (another customer's id is `404`).
@@ -360,6 +360,11 @@ customer, so a deleted account's token stops working at once.
 ```bash
 cd backend-gateway && mvn test
 ```
+
+## Run the dashboard
+
+See **[frontend/README.md](frontend/README.md)**: `cd frontend && npm install && npm run dev`, then open
+<http://localhost:5173> and sign in as `admin@sample-clg.local`.
 
 ## Run ml-engine
 
