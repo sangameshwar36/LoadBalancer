@@ -118,30 +118,39 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
         coordinator.recordRoutedRequest(route.websiteId());
 
         RouteTarget primary = routing.selectPrimary(route);
-        Attempt attempt = send(primary, fwd, stats);
-        boolean retried = false;
-        if (attempt.isFailure(props.retryStatuses())) {
-            onFailure(attempt, stats);
-            Optional<RouteTarget> next = routing.selectRetry(route, primary);
-            if (next.isPresent()) {
-                log.debug("Retrying {} {} for {} on {} after {} from {}", fwd.method(), fwd.pathAndQuery(),
-                        route.websiteName(), next.get().serverName(), attempt.describe(), primary.serverName());
-                attempt.discard();
-                retried = true;
-                stats.retried.increment();
-                attempt = send(next.get(), fwd, stats);
-                if (attempt.isFailure(props.retryStatuses())) {
-                    onFailure(attempt, stats);
+        List<RouteTarget> tried = new ArrayList<>(2); // in-flight bookkeeping for graceful draining
+        try {
+            Attempt attempt = send(primary, fwd, stats, tried);
+            boolean retried = false;
+            if (attempt.isFailure(props.retryStatuses())) {
+                onFailure(attempt, stats);
+                Optional<RouteTarget> next = routing.selectRetry(route, primary);
+                if (next.isPresent()) {
+                    log.debug("Retrying {} {} for {} on {} after {} from {}", fwd.method(), fwd.pathAndQuery(),
+                            route.websiteName(), next.get().serverName(), attempt.describe(), primary.serverName());
+                    attempt.discard();
+                    retried = true;
+                    stats.retried.increment();
+                    attempt = send(next.get(), fwd, stats, tried);
+                    if (attempt.isFailure(props.retryStatuses())) {
+                        onFailure(attempt, stats);
+                    }
                 }
             }
+            writeAttempt(request, response, route, attempt, retried, stats);
+        } finally {
+            tried.forEach(t -> stats.server(t.serverId()).inFlight.decrementAndGet());
         }
-        writeAttempt(request, response, route, attempt, retried, stats);
     }
 
     // ------------------------------------------------------------------ forwarding
 
-    private Attempt send(RouteTarget target, ForwardRequest fwd, TrafficStatsService.WebsiteTraffic stats) {
-        stats.server(target.serverId()).routed.increment();
+    private Attempt send(RouteTarget target, ForwardRequest fwd, TrafficStatsService.WebsiteTraffic stats,
+                         List<RouteTarget> tried) {
+        TrafficStatsService.ServerTraffic st = stats.server(target.serverId());
+        st.routed.increment();
+        st.inFlight.incrementAndGet();
+        tried.add(target);
         return forwarder.forward(target, fwd);
     }
 

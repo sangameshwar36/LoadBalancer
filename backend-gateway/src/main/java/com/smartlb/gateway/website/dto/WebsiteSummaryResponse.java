@@ -14,6 +14,10 @@ public record WebsiteSummaryResponse(
         String domainHost,
         RoutingStrategy routingStrategy,
         @JsonProperty("isActive") boolean isActive,
+        boolean autoscalingEnabled,
+        int minActiveServers,
+        int maxActiveServers,
+        int cooldownSeconds,
         long serverCount,
         long healthyServerCount,
         Instant createdAt,
@@ -21,6 +25,7 @@ public record WebsiteSummaryResponse(
 
     public static WebsiteSummaryResponse from(Website w, long serverCount, long healthyServerCount) {
         return new WebsiteSummaryResponse(w.getId(), w.getName(), w.getDomainHost(), w.getRoutingStrategy(),
-                w.getIsActive(), serverCount, healthyServerCount, w.getCreatedAt(), w.getUpdatedAt());
+                w.getIsActive(), w.isAutoscalingEnabled(), w.getMinActiveServers(), w.getMaxActiveServers(),
+                w.getCooldownSeconds(), serverCount, healthyServerCount, w.getCreatedAt(), w.getUpdatedAt());
     }
 }

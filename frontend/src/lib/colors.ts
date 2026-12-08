@@ -30,6 +30,8 @@ export const STATUS_STYLES: Record<ServerStatus, StatusStyle> = {
   DEGRADED: { label: 'Degraded', icon: '▲', badge: 'bg-yellow-100 text-yellow-800 ring-yellow-600/40' },
   CIRCUIT_OPEN: { label: 'Circuit open', icon: '✕', badge: 'bg-red-100 text-red-800 ring-red-600/30' },
   DOWN: { label: 'Down', icon: '✕', badge: 'bg-red-100 text-red-800 ring-red-600/30' },
+  DRAINING: { label: 'Draining', icon: '◐', badge: 'bg-amber-50 text-amber-800 ring-amber-600/40' },
+  PAUSED: { label: 'Paused', icon: '❚❚', badge: 'bg-slate-100 text-slate-700 ring-slate-500/30' },
 };
 
 /** aiScore bar fill: magnitude in one hue, so the bar never competes with the status colors. */

@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -45,6 +46,13 @@ public class TrafficStatsService {
 
     public record PlatformTraffic(Instant since, long totalRequests, long successfulResponses,
                                   long failedResponses, long retriedRequests) {
+    }
+
+    /** Requests currently being forwarded to this server by this gateway (drain check). */
+    public int inFlight(UUID websiteId, UUID serverId) {
+        WebsiteTraffic w = websites.get(websiteId);
+        ServerTraffic t = w == null ? null : w.peekServer(serverId);
+        return t == null ? 0 : t.inFlight();
     }
 
     public void forget(UUID websiteId) {
@@ -101,6 +109,8 @@ public class TrafficStatsService {
         final LongAdder routed = new LongAdder();
         /** Attempts that failed: connection error, timeout or 502/503/504. */
         final LongAdder failures = new LongAdder();
+        /** Forwards started and not yet finished (response fully streamed, or failed). */
+        final AtomicInteger inFlight = new AtomicInteger();
 
         public long routed() {
             return routed.sum();
@@ -108,6 +118,10 @@ public class TrafficStatsService {
 
         public long failures() {
             return failures.sum();
+        }
+
+        public int inFlight() {
+            return Math.max(0, inFlight.get());
         }
     }
 }

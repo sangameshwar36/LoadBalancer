@@ -17,6 +17,10 @@ public record WebsiteDetailResponse(
         String domainHost,
         RoutingStrategy routingStrategy,
         @JsonProperty("isActive") boolean isActive,
+        boolean autoscalingEnabled,
+        int minActiveServers,
+        int maxActiveServers,
+        int cooldownSeconds,
         long serverCount,
         long healthyServerCount,
         List<BackendServerResponse> servers,
@@ -26,6 +30,7 @@ public record WebsiteDetailResponse(
     public static WebsiteDetailResponse from(Website w, List<BackendServerResponse> servers) {
         long healthy = servers.stream().filter(s -> s.status() == ServerStatus.HEALTHY).count();
         return new WebsiteDetailResponse(w.getId(), w.getName(), w.getDomainHost(), w.getRoutingStrategy(),
-                w.getIsActive(), servers.size(), healthy, servers, w.getCreatedAt(), w.getUpdatedAt());
+                w.getIsActive(), w.isAutoscalingEnabled(), w.getMinActiveServers(), w.getMaxActiveServers(),
+                w.getCooldownSeconds(), servers.size(), healthy, servers, w.getCreatedAt(), w.getUpdatedAt());
     }
 }

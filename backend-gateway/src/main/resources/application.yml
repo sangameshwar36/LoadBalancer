@@ -95,6 +95,15 @@ smartlb:
     retention-prune-interval-ms: 600000
     http-threads: 16
     cycle-threads: 4
+  autoscaling:
+    history-samples: 12                     # raw samples per active server sent to /predict-scale (1 min)
+    rps-samples: 24                         # request-rate samples, one per poll interval (2 min)
+    lookahead: 60s                          # Holt forecast horizon
+    baseline-window: 30m                    # lowest latency in this window = a server's unloaded service time
+    drain-timeout: 3s                       # DRAINING -> PAUSED after in-flight requests finish, or this long
+    lifecycle-timeout: 1500ms               # /lifecycle/pause|resume calls and the wake-up /health check
+    scale-up-settle: 10s                    # gap between two autoscaler scale-ups (cooldownSeconds only delays scale-downs)
+    log-retention: 7d                       # scaling decision timeline
   proxy:
     connect-timeout: ${PROXY_CONNECT_TIMEOUT:2s}  # connection failure -> passive failure + retry
     read-timeout: ${PROXY_READ_TIMEOUT:30s}       # time until backend response headers

@@ -9,6 +9,7 @@ server metrics.
 1. [System architecture](#system-architecture)
 2. [Request & AI scoring lifecycle](#request--ai-scoring-lifecycle)
 3. [Quick start (local)](#quick-start) and [live demo](#live-demo-walkthrough)
+   and [AI autoscaling](#ai-driven-autoscaling)
 4. [Production security](#production-security)
 5. [Cloud deployment guide](#cloud-deployment-guide) (Docker Compose + PostgreSQL + your own domain)
 6. [Component reference](#layout): gateway API, poller, proxy, dashboard, ml-engine
@@ -213,6 +214,61 @@ domain, use the production overlay: [Cloud deployment guide](#cloud-deployment-g
 Useful options: `--rps 20`, `--duration 45`, `--chaos-delay-ms 3000`, `--chaos-start 10 --chaos-length 20`,
 `--no-setup` (never create the account or website). Without `--chaos` it runs steady traffic for 30 s.
 `python3 scripts/demo_traffic.py --help` lists everything. Ctrl+C stops it and always resets Server-1.
+
+## AI-driven autoscaling
+
+Per website (off by default), SmartLB-AI keeps between `minActiveServers` and `maxActiveServers` of its pool active
+and parks the rest as **standby** capacity. There is no "scale up at 85 % CPU" rule: ml-engine's
+`POST /predict-scale` (`ml-engine/app/autoscaler.py`, [CONTRACTS.md §7](CONTRACTS.md)) decides from one continuous model.
+
+* **Saturation matrix.** Each active server is a row of five pressures in [0, 1]: CPU, memory (cubed, so it only
+  bites near full), latency as queueing utilization `1 - baseline/latency` (an M/M/1 queue at 2× its unloaded
+  latency is 50 % utilized), in-flight requests `n/(n+8)`, and errors. A weighted power mean plus a
+  latency-acceleration term gives the **Effective Saturation Index** `L_i`; the pool's saturation is their mean.
+* **Latency knee.** Response time grows as `1/(1-L)`: the *linear regime* ends at 1.25× (`L = 0.2`) and the *knee*
+  starts at 2× (`L = 0.5`). The measured latency elasticity `d ln latency / d ln (rps per server)` flags the knee
+  directly (≥ 1: latency grows faster than load), even when CPU is moderate.
+* **Holt forecaster.** Damped double exponential smoothing over the request-rate series and the composite
+  saturation forecasts the next 60 s; the matrix is re-evaluated at the forecast load (Little's law for in-flight).
+* **Decisions** (each pass, after every poll cycle): wake paused servers for a scheduled event in its pre-warm window
+  (`PREDICTIVE_SCHEDULED_EVENT`), for a forecast or current knee (`PREDICTIVE_SURGE`, `SATURATION_KNEE_SCALE_UP`);
+  pause the lowest-scored server when spreading the load over N−1 keeps latency linear and the index under the
+  1.6× sizing target (`EXCESS_CAPACITY_SCALE_DOWN`); otherwise `HOLD`.
+
+The gateway applies decisions gracefully ([CONTRACTS.md §8](CONTRACTS.md)): scale-down is `HEALTHY → DRAINING` (no new
+requests; waits for in-flight ones, at most 3 s) `→ PAUSED` plus a best-effort `POST /lifecycle/pause` to the backend;
+scale-up is `POST /lifecycle/resume`, a health check, then `HEALTHY`. Paused servers get no traffic and no probes.
+Scale-downs wait `cooldownSeconds` (default 25) after any scaling action; scale-ups never do. If ml-engine is down
+the gateway only enforces the min/max bounds and event floors, and never scales on load.
+
+In the dashboard's **AI Autoscaling & Seasonal Events** card: turn it on, set min/max/cooldown, watch current and
+predicted saturation and the RPS forecast, schedule surge windows (a "Seasonal Sale" with pre-warm minutes and a
+target server count), and follow the decisions timeline. The server table has **Pause** / **Wake** buttons.
+
+**Demo** (about 4 minutes, needs the five demo servers):
+
+```bash
+scripts/start-local.sh --with-demo-backends
+python3 scripts/demo_autoscale.py
+```
+
+It gives each demo server a one-worker pool (`/simulate/capacity`, so latency climbs a real queueing knee), turns
+autoscaling on (min 2, max 5, 15 s cooldown) and runs four phases: calm 6 req/s (servers are drained and paused down
+to 2), surge 60 req/s (paused servers are woken), calm again (the pool shrinks) and a scheduled Seasonal Sale three
+minutes out (every paused server is woken during its pre-warm window, with no extra traffic). A recorded run:
+
+```text
+  [   40s] calm  active 2/5  sat 14% -> 14%  rps  6.1 ->   6.2  SCALE_DOWN EXCESS_CAPACITY_SCALE_DOWN
+          >>> PAUSED Server-3  (autoscaler: EXCESS_CAPACITY_SCALE_DOWN)
+  [  100s] surge active 3/5  sat 27% -> 54%  rps 21.7 ->  29.1  SCALE_UP   PREDICTIVE_SURGE
+          >>> WOKE   Server-1  (autoscaler: PREDICTIVE_SURGE)
+  [  230s] sale  active 5/5  sat 21% -> 28%  rps  6.2 ->  27.8  SCALE_UP   PREDICTIVE_SCHEDULED_EVENT
+```
+
+API (JWT, tenant-scoped): `PUT /api/websites/{id}` with `autoscalingEnabled`, `minActiveServers`, `maxActiveServers`,
+`cooldownSeconds`; `GET /api/websites/{id}/autoscaling`; `GET /api/websites/{id}/scaling-events`;
+`POST|GET /api/websites/{id}/traffic-events`, `DELETE /api/websites/{id}/traffic-events/{eventId}`;
+`POST /api/websites/{id}/servers/{serverId}/pause|wake`.
 
 ## Production security
 
@@ -766,9 +822,9 @@ OpenAPI docs: <http://127.0.0.1:8000/docs>. Tests: `cd ml-engine && pytest -q`.
 
 | Component | Command | What it covers |
 |---|---|---|
-| backend-gateway | `cd backend-gateway && mvn test` | 133 tests: auth, tenant isolation, pool API, poller/EMA/circuit breaker, ml-engine fallback, reverse proxy (routing, failover, hop-by-hop headers, chunked responses, 413), SSRF guard in both modes |
-| ml-engine | `cd ml-engine && .venv/bin/python -m pytest -q` | 21 tests: scoring factors, overload penalties, trend detection, softmax weights, API contract |
-| frontend | `cd frontend && npm test` (and `npm run build`) | 26 tests: API client, auth flow, gateway-unreachable banner and reconnect, toasts, empty states, charts data |
+| backend-gateway | `cd backend-gateway && mvn test` | 153 tests: auth, tenant isolation, pool API, poller/EMA/circuit breaker, ml-engine fallback, reverse proxy (routing, failover, hop-by-hop headers, chunked responses, 413), SSRF guard in both modes, admin API, autoscaling (drain/pause/wake, cooldown, events, fallback, schema upgrade) |
+| ml-engine | `cd ml-engine && .venv/bin/python -m pytest -q` | 41 tests: scoring factors, overload penalties, trend detection, softmax weights, API contract, autoscaler (matrix, Holt, knee, counterfactual scale-down, pre-warm) |
+| frontend | `cd frontend && npm test` (and `npm run build`) | 39 tests: API client, auth flow, gateway-unreachable banner and reconnect, toasts, empty states, charts data, admin console, autoscaling card |
 
 End-to-end check of the local workflow: `scripts/start-local.sh --with-demo-backends`, then
 `python3 scripts/demo_traffic.py --chaos` (see [Live Demo Walkthrough](#live-demo-walkthrough)).

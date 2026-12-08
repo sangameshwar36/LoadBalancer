@@ -19,7 +19,9 @@ public record AdminOverviewResponse(
         Traffic traffic,
         Instant generatedAt) {
 
-    public record Servers(long total, long healthy, long degraded, long down, long circuitOpen, long unhealthy) {
+    /** {@code draining} / {@code paused}: parked by autoscaling (standby capacity, not unhealthy). */
+    public record Servers(long total, long healthy, long degraded, long down, long circuitOpen, long unhealthy,
+                          long draining, long paused) {
     }
 
     @JsonInclude(JsonInclude.Include.ALWAYS)

@@ -2,9 +2,9 @@
 # SmartLB-AI: start the whole stack locally with one command.
 #
 #   scripts/start-local.sh                       # ml-engine :8000, gateway :8080, dashboard :5173
-#   scripts/start-local.sh --with-demo-backends  # ...plus the 3 sample college servers on :9001-9003
+#   scripts/start-local.sh --with-demo-backends  # ...plus the 5 sample college servers on :9001-9005
 #
-# Without --with-demo-backends the gateway uses whatever is already listening on 9001-9003.
+# Without --with-demo-backends the gateway uses whatever is already listening on 9001-9005.
 # PIDs go to .pids/, logs to .logs/. Stop everything with scripts/stop-local.sh.
 #
 # Environment overrides: GATEWAY_STARTUP_TIMEOUT (seconds, default 240), SKIP_GATEWAY_BUILD=1 (reuse the jar),
@@ -130,7 +130,7 @@ wait_for() {  # wait_for <name> <url> <timeout-seconds>
 }
 
 # ---------------------------------------------------------------- refuse double starts / port clashes
-for name in ml-engine backend-gateway frontend demo-server-1 demo-server-2 demo-server-3; do
+for name in ml-engine backend-gateway frontend demo-server-1 demo-server-2 demo-server-3 demo-server-4 demo-server-5; do
     if is_running "$name"; then
         die "$name is already running (pid $(head -n 1 "$PID_DIR/$name.pid")). Run scripts/stop-local.sh first."
     fi
@@ -140,7 +140,7 @@ for port in 8000 8080 5173; do
     port_in_use "$port" && die "Port $port is already in use by another process. Free it and try again."
 done
 if [ "$WITH_DEMO" = 1 ]; then
-    for port in 9001 9002 9003; do
+    for port in 9001 9002 9003 9004 9005; do
         port_in_use "$port" && die "Port $port is already in use; drop --with-demo-backends to use the servers already there."
     done
 fi
@@ -178,8 +178,8 @@ fi
 
 # ---------------------------------------------------------------- start
 if [ "$WITH_DEMO" = 1 ]; then
-    say "Starting demo backends on 9001-9003"
-    for i in 1 2 3; do
+    say "Starting demo backends on 9001-9005"
+    for i in 1 2 3 4 5; do
         start "demo-server-$i" "$ROOT/demo-backend" "server.py" python3 server.py --port "900$i" --name "Server-$i"
     done
 fi
@@ -197,7 +197,7 @@ start frontend "$ROOT/frontend" "vite" node node_modules/vite/bin/vite.js --port
 wait_for frontend http://localhost:5173/ 60
 
 if [ "$WITH_DEMO" = 1 ]; then
-    for i in 1 2 3; do wait_for "demo-server-$i" "http://127.0.0.1:900$i/health" 15; done
+    for i in 1 2 3 4 5; do wait_for "demo-server-$i" "http://127.0.0.1:900$i/health" 15; done
 else
     for i in 1 2 3; do
         http_ok "http://127.0.0.1:900$i/health" \
@@ -216,6 +216,7 @@ SmartLB-AI is running.
   ML engine      http://localhost:8000/docs
 
   Drive a demo:  python3 scripts/demo_traffic.py --chaos
+  Autoscaling:   python3 scripts/demo_autoscale.py        (needs --with-demo-backends: Server-1..5)
   Logs:          .logs/      Stop: scripts/stop-local.sh
 
 EOF

@@ -1,5 +1,6 @@
 package com.smartlb.gateway.monitoring;
 
+import com.smartlb.gateway.autoscaling.AutoscalingService;
 import com.smartlb.gateway.contract.ScoreRequest;
 import com.smartlb.gateway.domain.BackendServer;
 import com.smartlb.gateway.domain.ServerMetricLog;
@@ -37,7 +38,9 @@ import java.util.concurrent.TimeUnit;
  *   <li>apply: circuit-breaker transitions, raw {@link ServerMetricLog} rows, EMA smoothing</li>
  *   <li>score: {@code POST /score} to ml-engine (local fallback on failure), no transaction open</li>
  *   <li>apply: {@code aiScore} and HEALTHY/DEGRADED per server</li>
+ *   <li>autoscale: {@link AutoscalingService#afterPollCycle} (only for websites with autoscaling enabled)</li>
  * </ol>
+ * DRAINING / PAUSED servers are skipped by the probe and scoring phases (their score stays 0).
  * Servers deleted, or whose {@code baseUrl} changed, while a cycle is in flight are skipped.
  */
 @Slf4j
@@ -53,11 +56,13 @@ public class ServerPollerService {
     private final PollerExecutors executors;
     private final TransactionTemplate tx;
     private final TransactionTemplate readTx;
+    private final AutoscalingService autoscaling;
 
     public ServerPollerService(BackendServerRepository serverRepository, ServerMetricLogRepository metricLogRepository,
                                BackendProber prober, MlScoringClient scoringClient, MetricSmoother smoother,
                                PollerProperties props, PollerExecutors executors,
-                               PlatformTransactionManager txManager) {
+                               PlatformTransactionManager txManager, AutoscalingService autoscaling) {
+        this.autoscaling = autoscaling;
         this.serverRepository = serverRepository;
         this.metricLogRepository = metricLogRepository;
         this.prober = prober;
@@ -74,24 +79,30 @@ public class ServerPollerService {
         Instant startedAt = Instant.now();
         long t0 = System.nanoTime();
 
+        // DRAINING / PAUSED servers are parked by the autoscaler: not probed until woken (CONTRACTS.md §8).
         List<Target> targets = readTx.execute(s -> serverRepository.findAllByWebsiteIdOrderByServerNameAsc(websiteId)
                 .stream()
+                .filter(b -> !b.getStatus().isParked())
                 .map(b -> new Target(b.getId(), b.getServerName(), b.getBaseUrl(), b.getHealthEndpoint(),
                         b.getMetricsEndpoint(), b.getStatus()))
                 .toList());
         if (targets == null || targets.isEmpty()) {
+            autoscaling.afterPollCycle(websiteId); // a fully paused pool can still need a wake-up
             return new PollCycleResult(websiteId, trigger, startedAt, elapsedMs(t0), 0, 0, 0, 0, null, null);
         }
 
         List<ProbeResult> probes = probeAll(targets);
         Map<UUID, Long> sampleIds = new HashMap<>();
         ScoreRequest scoreRequest = tx.execute(s -> applyProbes(websiteId, probes, sampleIds));
-        ScoringOutcome outcome = scoringClient.score(scoreRequest);
+        ScoringOutcome outcome = scoreRequest.servers().isEmpty()
+                ? new ScoringOutcome(ScoringOutcome.Source.ML_ENGINE, null, Map.of())
+                : scoringClient.score(scoreRequest);
         int[] counts = tx.execute(s -> applyScores(websiteId, outcome, sampleIds));
 
         PollCycleResult result = new PollCycleResult(websiteId, trigger, startedAt, elapsedMs(t0),
                 targets.size(), counts[0], counts[1], counts[2], outcome.source(), outcome.modelVersion());
         log.debug("Poll cycle {}", result);
+        autoscaling.afterPollCycle(websiteId); // no-op unless the website has autoscaling enabled
         return result;
     }
 
@@ -121,8 +132,8 @@ public class ServerPollerService {
 
         for (ProbeResult r : probes) {
             BackendServer server = servers.get(r.target().serverId());
-            if (server == null || !server.getBaseUrl().equals(r.target().baseUrl())) {
-                continue; // deleted or re-pointed while we were probing
+            if (server == null || !server.getBaseUrl().equals(r.target().baseUrl()) || server.getStatus().isParked()) {
+                continue; // deleted, re-pointed or parked while we were probing
             }
             server.setLastCheckedAt(r.checkedAt());
 
@@ -163,6 +174,9 @@ public class ServerPollerService {
             if (strategy == null) {
                 strategy = b.getWebsite().getRoutingStrategy().name();
             }
+            if (b.getStatus().isParked()) {
+                continue; // not part of the routable pool; older ml-engines would also reject the status
+            }
             boolean routable = b.getStatus().isRoutable();
             ScoreRequest.Metrics metrics = routable
                     ? smoother.get(b.getId(), b.getBaseUrl()).map(ServerPollerService::toContract).orElse(null)
@@ -193,8 +207,10 @@ public class ServerPollerService {
         int healthy = 0, degraded = 0, unavailable = 0;
         for (BackendServer server : loadPool(websiteId).values()) {
             if (!server.getStatus().isRoutable()) {
-                server.setAiScore(0.0); // zero-score rule
-                unavailable++;
+                server.setAiScore(0.0); // zero-score rule (DOWN, CIRCUIT_OPEN, DRAINING, PAUSED)
+                if (!server.getStatus().isParked()) {
+                    unavailable++;
+                }
                 continue;
             }
             ScoringOutcome.ServerResult r = outcome.scores().get(server.getId());

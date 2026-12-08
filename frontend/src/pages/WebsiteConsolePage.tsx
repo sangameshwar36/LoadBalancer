@@ -2,7 +2,15 @@ import { useCallback, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ApiError } from '../api/client';
 import { api } from '../api/endpoints';
-import type { CreateServerRequest, PollCycleResult, RoutingStrategy, ServerLatestMetrics, UpdateWebsiteRequest } from '../api/types';
+import type {
+  CreateServerRequest,
+  CreateTrafficEventRequest,
+  PollCycleResult,
+  RoutingStrategy,
+  ServerLatestMetrics,
+  TrafficEvent,
+  UpdateWebsiteRequest,
+} from '../api/types';
 import { usePolling } from '../hooks/usePolling';
 import { seriesColorMap } from '../lib/colors';
 import { fmtTime, strategyLabel } from '../lib/format';
@@ -11,6 +19,7 @@ import { ServerPoolTable } from '../components/console/ServerPoolTable';
 import { AddServerForm } from '../components/console/AddServerForm';
 import { TrafficPanel } from '../components/console/TrafficPanel';
 import { HistoryCharts } from '../components/console/HistoryCharts';
+import { AutoscalingPanel } from '../components/console/AutoscalingPanel';
 import { useToast } from '../components/Toast';
 
 const REFRESH_MS = 5_000;
@@ -23,6 +32,9 @@ export function WebsiteConsolePage() {
   const latest = usePolling((signal) => api.latestMetrics(websiteId, signal), REFRESH_MS, [websiteId]);
   const traffic = usePolling((signal) => api.traffic(websiteId, signal), REFRESH_MS, [websiteId]);
   const history = usePolling((signal) => api.metricHistory(websiteId, HISTORY_LIMIT, signal), REFRESH_MS, [websiteId]);
+  const scaling = usePolling((signal) => api.autoscaling(websiteId, signal), REFRESH_MS, [websiteId]);
+  const timeline = usePolling((signal) => api.scalingEvents(websiteId, 30, signal), REFRESH_MS, [websiteId]);
+  const surgeEvents = usePolling((signal) => api.trafficEvents(websiteId, signal), REFRESH_MS * 6, [websiteId]);
 
   const [saving, setSaving] = useState<'strategy' | 'active' | null>(null);
   const [polling, setPolling] = useState(false);
@@ -34,8 +46,8 @@ export function WebsiteConsolePage() {
   const colors = useMemo(() => seriesColorMap(servers), [servers]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([latest.refresh(), traffic.refresh(), history.refresh(), site.refresh()]);
-  }, [latest, traffic, history, site]);
+    await Promise.all([latest.refresh(), traffic.refresh(), history.refresh(), site.refresh(), scaling.refresh(), timeline.refresh()]);
+  }, [latest, traffic, history, site, scaling, timeline]);
 
   async function update(req: UpdateWebsiteRequest, which: 'strategy' | 'active') {
     setSaving(which);
@@ -89,6 +101,59 @@ export function WebsiteConsolePage() {
       await refreshAll();
     } catch (e) {
       toast.show('error', `Could not remove ${s.serverName}`, (e as Error).message);
+    }
+  }
+
+  async function updateAutoscaling(req: UpdateWebsiteRequest) {
+    site.setData(await api.updateWebsite(websiteId, req));
+    void scaling.refresh();
+    if (req.autoscalingEnabled !== undefined) {
+      toast.show(
+        'info',
+        req.autoscalingEnabled ? 'AI autoscaling is on' : 'AI autoscaling is off',
+        req.autoscalingEnabled
+          ? 'The pool is re-evaluated every poll cycle (about 5 s).'
+          : 'The pool stays as it is now. Paused servers stay paused until you wake them.',
+      );
+    }
+  }
+
+  async function pauseServer(s: ServerLatestMetrics) {
+    try {
+      await api.pauseServer(websiteId, s.serverId);
+      toast.show('info', `${s.serverName} paused`, 'It finished its in-flight requests and no longer receives traffic.');
+      await refreshAll();
+    } catch (e) {
+      toast.show('error', `Could not pause ${s.serverName}`, (e as Error).message);
+    }
+  }
+
+  async function wakeServer(s: ServerLatestMetrics) {
+    try {
+      const r = await api.wakeServer(websiteId, s.serverId);
+      if (r.status === 'HEALTHY') {
+        toast.show('success', `${s.serverName} is back in the pool`, 'It passed its health check and takes traffic now.');
+      } else {
+        toast.show('warning', `${s.serverName} woke up unhealthy`, 'Its health check failed; it rejoins as soon as it recovers.');
+      }
+      await refreshAll();
+    } catch (e) {
+      toast.show('error', `Could not wake ${s.serverName}`, (e as Error).message);
+    }
+  }
+
+  async function createSurgeEvent(req: CreateTrafficEventRequest) {
+    await api.createTrafficEvent(websiteId, req);
+    toast.show('success', `${req.eventName} scheduled`, 'Paused servers will be woken before it starts.');
+    await surgeEvents.refresh();
+  }
+
+  async function deleteSurgeEvent(e: TrafficEvent) {
+    try {
+      await api.deleteTrafficEvent(websiteId, e.id);
+      await surgeEvents.refresh();
+    } catch (err) {
+      toast.show('error', `Could not delete ${e.eventName}`, (err as Error).message);
     }
   }
 
@@ -179,12 +244,34 @@ export function WebsiteConsolePage() {
         }
       >
         {latest.data ? (
-          <ServerPoolTable servers={servers} colors={colors} onRemove={removeServer} domainHost={w.domainHost} />
+          <ServerPoolTable
+            servers={servers}
+            colors={colors}
+            onRemove={removeServer}
+            onPause={pauseServer}
+            onWake={wakeServer}
+            domainHost={w.domainHost}
+          />
         ) : (
           <div className="flex items-center gap-2 py-6 text-sm text-slate-500">
             <Spinner /> Loading servers…
           </div>
         )}
+      </Card>
+
+      <Card
+        title="AI Autoscaling & Seasonal Events"
+        actions={scaling.error ? <span className="text-xs text-red-600">{scaling.error.message}</span> : undefined}
+      >
+        <AutoscalingPanel
+          website={w}
+          status={scaling.data}
+          events={surgeEvents.data}
+          timeline={timeline.data}
+          onUpdate={updateAutoscaling}
+          onCreateEvent={createSurgeEvent}
+          onDeleteEvent={deleteSurgeEvent}
+        />
       </Card>
 
       <Card title="Add backend server">
@@ -218,6 +305,17 @@ export function PoolHealthNotice({ servers, domainHost, active }: { servers: Ser
     );
   }
   const routable = servers.filter((s) => s.status === 'HEALTHY' || s.status === 'DEGRADED').length;
+  const paused = servers.filter((s) => s.status === 'PAUSED' || s.status === 'DRAINING').length;
+  if (routable === 0 && paused > 0) {
+    return (
+      <div role="alert" className="rounded-md bg-red-50 px-4 py-3 text-sm text-red-800 ring-1 ring-red-200">
+        <p className="font-semibold">No server can take traffic right now</p>
+        <p className="mt-0.5">
+          {paused} server(s) are paused and the rest are down, so visitors get <span className="font-mono">503</span>. Wake a paused server below.
+        </p>
+      </div>
+    );
+  }
   if (routable === 0) {
     return (
       <div role="alert" className="rounded-md bg-red-50 px-4 py-3 text-sm text-red-800 ring-1 ring-red-200">

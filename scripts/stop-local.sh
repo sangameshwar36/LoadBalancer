@@ -49,7 +49,7 @@ stop_one() {  # stop_one <name>
 
 echo "Stopping SmartLB-AI"
 # Reverse start order: dashboard, gateway, ml-engine, then the demo servers.
-for name in frontend backend-gateway ml-engine demo-server-1 demo-server-2 demo-server-3; do
+for name in frontend backend-gateway ml-engine demo-server-1 demo-server-2 demo-server-3 demo-server-4 demo-server-5; do
     stop_one "$name"
 done
 # Anything else someone dropped in .pids/

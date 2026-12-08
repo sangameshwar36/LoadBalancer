@@ -12,6 +12,7 @@ import com.smartlb.gateway.domain.ServerStatus;
  *  CIRCUIT_OPEN/DOWN --fail--&gt; unchanged (failures keep counting), aiScore = 0
  *  CIRCUIT_OPEN/DOWN --2xx (recovery probe)--&gt; HEALTHY, failures = 0
  *  HEALTHY/DEGRADED --2xx--&gt; failures = 0 (HEALTHY vs DEGRADED is then decided by scoring)
+ *  DRAINING/PAUSED --any--&gt; unchanged (lifecycle states belong to the autoscaler; a failure still counts)
  * </pre>
  */
 public final class HealthTransitions {
@@ -22,7 +23,11 @@ public final class HealthTransitions {
     }
 
     public static Outcome onHealthSuccess(BackendServer server) {
-        boolean wasOpen = !server.getStatus().isRoutable();
+        if (server.getStatus().isParked()) {
+            server.setConsecutiveFailures(0);
+            return Outcome.OK; // a passing check never un-pauses a server: only a wake does
+        }
+        boolean wasOpen = server.getStatus().isFailed();
         server.setConsecutiveFailures(0);
         if (wasOpen) {
             server.setStatus(ServerStatus.HEALTHY);

@@ -16,11 +16,14 @@ import jakarta.persistence.ManyToOne;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Getter;
+import org.hibernate.annotations.ColumnDefault;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
@@ -74,12 +77,46 @@ public class Website extends AuditableEntity {
     @Column(name = "is_active", nullable = false)
     private Boolean isActive = Boolean.TRUE;
 
+    // ---- AI autoscaling (CONTRACTS.md §8). Column defaults let ddl-auto=update add them to existing tables.
+
+    /** Off by default: a pool stays static until its owner opts in. */
+    @NotNull
+    @ColumnDefault("false")
+    @Column(name = "autoscaling_enabled", nullable = false)
+    private Boolean autoscalingEnabled = Boolean.FALSE;
+
+    @NotNull
+    @Min(1)
+    @Max(256)
+    @ColumnDefault("2")
+    @Column(name = "min_active_servers", nullable = false)
+    private Integer minActiveServers = 2;
+
+    @NotNull
+    @Min(1)
+    @Max(256)
+    @ColumnDefault("5")
+    @Column(name = "max_active_servers", nullable = false)
+    private Integer maxActiveServers = 5;
+
+    /** Minimum seconds after any scaling action before the next scale-down (scale-ups are not delayed). */
+    @NotNull
+    @Min(0)
+    @Max(3600)
+    @ColumnDefault("25")
+    @Column(name = "cooldown_seconds", nullable = false)
+    private Integer cooldownSeconds = 25;
+
     @OneToMany(mappedBy = "website", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<BackendServer> backendServers = new ArrayList<>();
 
     public Website(String name, String domainHost) {
         this.name = name;
         this.domainHost = domainHost;
+    }
+
+    public boolean isAutoscalingEnabled() {
+        return Boolean.TRUE.equals(autoscalingEnabled);
     }
 
     public void addBackendServer(BackendServer server) {
