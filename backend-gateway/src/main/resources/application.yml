@@ -62,7 +62,7 @@ smartlb:
       expiration: ${JWT_EXPIRATION:24h}
       issuer: smartlb-gateway
   cors:
-    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
   ml-engine:
     base-url: ${ML_ENGINE_URL:http://127.0.0.1:8000}
     timeout: ${ML_ENGINE_TIMEOUT:1500ms}

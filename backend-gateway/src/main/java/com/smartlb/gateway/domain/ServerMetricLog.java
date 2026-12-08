@@ -68,6 +68,14 @@ public class ServerMetricLog extends AuditableEntity {
     @Column(name = "error_rate")
     private Double errorRate;
 
+    /**
+     * {@code BackendServer.aiScore} (0-100) assigned in the poll cycle that stored this sample; null for rows
+     * written before scoring finished (or before this column existed).
+     */
+    @DecimalMin("0.0") @DecimalMax("100.0")
+    @Column(name = "ai_score")
+    private Double aiScore;
+
     @NotNull
     @Column(name = "recorded_at", nullable = false)
     private Instant recordedAt = Instant.now();

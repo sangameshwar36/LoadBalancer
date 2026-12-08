@@ -161,14 +161,16 @@ class MonitoringIntegrationTest {
         assertThat(MAPPER.readTree(last(ML.requestBodies("/score")))
                 .at("/servers/0/metrics/cpu_usage").asDouble()).isEqualTo(62.0, org.assertj.core.data.Offset.offset(1e-9));
 
-        // History stores the raw samples, oldest first.
+        // History stores the raw samples, oldest first, each stamped with the score its cycle assigned.
         call(token, get("/api/websites/{id}/metrics/history?limit=50", site))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.limit").value(50))
                 .andExpect(jsonPath("$.servers[0].serverId").value(id))
                 .andExpect(jsonPath("$.servers[0].samples.length()").value(2))
                 .andExpect(jsonPath("$.servers[0].samples[0].cpuUsage").value(20.0))
-                .andExpect(jsonPath("$.servers[0].samples[1].cpuUsage").value(80.0));
+                .andExpect(jsonPath("$.servers[0].samples[1].cpuUsage").value(80.0))
+                .andExpect(jsonPath("$.servers[0].samples[0].aiScore").value(80.0))
+                .andExpect(jsonPath("$.servers[0].samples[1].aiScore").value(38.0));
 
         // After a restart (no in-memory state) the first sample is blended with the last stored log.
         smoother.forget(UUID.fromString(id));

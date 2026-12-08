@@ -1,0 +1,162 @@
+// Mirrors backend-gateway's management API (camelCase). See CONTRACTS.md §3 and §6.
+
+export type RoutingStrategy = 'AI_WEIGHTED' | 'ROUND_ROBIN';
+export type ServerStatus = 'HEALTHY' | 'DEGRADED' | 'DOWN' | 'CIRCUIT_OPEN';
+
+export interface Customer {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthResponse {
+  accessToken: string;
+  tokenType: string;
+  expiresIn: number;
+  expiresAt: string;
+  customer: Customer;
+}
+
+export interface WebsiteSummary {
+  id: string;
+  name: string;
+  domainHost: string;
+  routingStrategy: RoutingStrategy;
+  isActive: boolean;
+  serverCount: number;
+  healthyServerCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BackendServer {
+  id: string;
+  websiteId: string;
+  serverName: string;
+  baseUrl: string;
+  healthEndpoint: string;
+  metricsEndpoint: string;
+  status: ServerStatus;
+  aiScore: number;
+  consecutiveFailures: number;
+  lastCheckedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebsiteDetail extends WebsiteSummary {
+  servers: BackendServer[];
+}
+
+export interface CreateWebsiteRequest {
+  name: string;
+  domainHost: string;
+  routingStrategy?: RoutingStrategy;
+}
+
+export interface UpdateWebsiteRequest {
+  name?: string;
+  domainHost?: string;
+  routingStrategy?: RoutingStrategy;
+  isActive?: boolean;
+}
+
+export interface CreateServerRequest {
+  serverName: string;
+  baseUrl: string;
+  healthEndpoint?: string;
+  metricsEndpoint?: string;
+}
+
+/** One sample. Null means "not reported" (never zero). */
+export interface MetricValues {
+  cpuUsage: number | null;
+  memoryUsage: number | null;
+  responseTimeMs: number | null;
+  activeConnections: number | null;
+  /** Fraction 0-1. */
+  errorRate: number | null;
+  /** Only on history samples: the score that sample's poll cycle assigned. */
+  aiScore?: number | null;
+  recordedAt: string | null;
+}
+
+export interface ServerLatestMetrics {
+  serverId: string;
+  serverName: string;
+  baseUrl: string;
+  status: ServerStatus;
+  aiScore: number;
+  consecutiveFailures: number;
+  lastCheckedAt: string | null;
+  metricsSource: 'SMOOTHED' | 'RAW' | null;
+  metrics: MetricValues | null;
+}
+
+export interface WebsiteLatestMetrics {
+  websiteId: string;
+  domainHost: string;
+  routingStrategy: RoutingStrategy;
+  servers: ServerLatestMetrics[];
+}
+
+export interface WebsiteMetricHistory {
+  websiteId: string;
+  limit: number;
+  servers: { serverId: string; serverName: string; samples: MetricValues[] }[];
+}
+
+export interface PollCycleResult {
+  websiteId: string;
+  trigger: string;
+  startedAt: string;
+  durationMs: number;
+  serversPolled: number;
+  healthy: number;
+  degraded: number;
+  unavailable: number;
+  scoringSource: string | null;
+  modelVersion: string | null;
+}
+
+export interface PollNowResponse {
+  cycle: PollCycleResult;
+  latest: WebsiteLatestMetrics;
+}
+
+export interface ServerTraffic {
+  serverId: string;
+  serverName: string;
+  status: ServerStatus;
+  aiScore: number;
+  routedRequests: number;
+  failedAttempts: number;
+  percentage: number;
+}
+
+export interface WebsiteTraffic {
+  websiteId: string;
+  websiteName: string;
+  domainHost: string;
+  routingStrategy: RoutingStrategy;
+  since: string | null;
+  totalRequests: number;
+  successfulResponses: number;
+  failedResponses: number;
+  retriedRequests: number;
+  totalRoutedAttempts: number;
+  servers: ServerTraffic[];
+}
+
+/** CONTRACTS.md §3 error body. */
+export interface ApiErrorBody {
+  timestamp?: string;
+  status?: number;
+  error?: string;
+  message?: string;
+  path?: string;
+  fieldErrors?: Record<string, string>;
+}
