@@ -1,0 +1,72 @@
+server:
+  port: ${SERVER_PORT:8080}
+  error:
+    include-message: always
+    include-stacktrace: never
+
+spring:
+  application:
+    name: smartlb-gateway
+
+  # --- Default: embedded H2 file DB (zero setup). Switch with SPRING_PROFILES_ACTIVE=postgres ---
+  # AUTO_SERVER=TRUE lets several processes (app, H2 console, IDE) open the same file without lock errors.
+  datasource:
+    url: ${DB_URL:jdbc:h2:file:./data/smartlb;AUTO_SERVER=TRUE;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH}
+    username: ${DB_USERNAME:sa}
+    password: ${DB_PASSWORD:}
+    driver-class-name: org.h2.Driver
+    hikari:
+      pool-name: smartlb-pool
+      maximum-pool-size: 10
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: ${JPA_DDL_AUTO:update}
+    properties:
+      hibernate:
+        format_sql: true
+        jdbc:
+          time_zone: UTC
+    show-sql: false
+
+  h2:
+    console:
+      enabled: ${H2_CONSOLE_ENABLED:true}
+      path: /h2-console
+      settings:
+        web-allow-others: false
+
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    default-property-inclusion: non_null
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+
+smartlb:
+  security:
+    jwt:
+      # Base64-encoded HMAC key (>= 256 bits). DEV ONLY - always override with JWT_SECRET outside local dev:
+      #   openssl rand -base64 48
+      secret: ${JWT_SECRET:mAXLO73BFCD7WZY/a9EjmAiHa7lLQAoeFlj0Mw5L9aFwenJdCvC4z6JrDXLG/I+N}
+      expiration: ${JWT_EXPIRATION:24h}
+      issuer: smartlb-gateway
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+  ml-engine:
+    base-url: ${ML_ENGINE_URL:http://127.0.0.1:8000}
+    timeout: 500ms
+
+logging:
+  level:
+    com.smartlb: INFO
