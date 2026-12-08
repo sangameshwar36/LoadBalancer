@@ -61,6 +61,10 @@ Gateway behaviour (details in §4):
   moving average (`0.7 × new + 0.3 × previous`); ml-engine scores the smoothed values.
 * Out-of-range values are clamped into range; `NaN`/infinite values are treated as missing.
 * `timestamp` is used only if within 5 minutes of the gateway clock.
+* Alias field names are accepted when the standard name is absent (the standard name wins if both are sent):
+  `cpu_usage_percent`, `memory_usage_percent`, `avg_response_time_ms`, `active_connections`. If `error_rate` is
+  absent it is computed as `total_errors / total_requests` when both are present and `total_requests > 0`,
+  otherwise it is `0.0`.
 
 Java mirror: `backend-gateway/.../contract/BackendMetricsPayload.java`.
 
