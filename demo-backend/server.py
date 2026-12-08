@@ -10,7 +10,9 @@ Implements CONTRACTS.md §1 (GET /health, GET /metrics) plus simulation controls
     POST /simulate/reset              clear all simulations
     GET  /simulate                    current simulation state
 
-Any other GET path is a "page" served by this server (sleeps for the simulated delay).
+Any other path is a page of the sample college site (/, /about, /departments, /admissions, /contact), served
+for every method (sleeps for the simulated delay). Each page shows which server answered, so you can watch the
+SmartLB-AI proxy spread clicks across the pool. Unknown paths get a 404 page.
 
 Usage:  python3 server.py --port 9001 --name Server-1
 """
@@ -25,6 +27,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 WINDOW_SECONDS = 30.0
+
+PAGES = {
+    "/": ("Home", "Welcome to Sample College of Engineering. Explore our departments, admissions and campus life."),
+    "/about": ("About", "Founded in 1998, Sample College offers undergraduate and postgraduate engineering programs."),
+    "/departments": ("Departments", "Computer Science, Electronics, Mechanical, Civil and Electrical Engineering."),
+    "/admissions": ("Admissions", "Applications for the 2027 batch are open. Entrance exam scores are required."),
+    "/contact": ("Contact", "Sample College, 1 Campus Road. Email: office@sample-clg.local"),
+}
+COLORS = ["#2563eb", "#16a34a", "#dc2626", "#9333ea", "#ea580c", "#0891b2"]
+
+
+def render_page(server_name: str, path: str):
+    """Returns (status, html) for a college page; the banner names the server that served it."""
+    key = path.rstrip("/") or "/"
+    if key.endswith(".html"):
+        key = key[:-5] if key != "/index.html" else "/"
+    title, text = PAGES.get(key, ("Not found", f"No page at {path}"))
+    color = COLORS[sum(map(ord, server_name)) % len(COLORS)]
+    nav = " | ".join(f'<a href="{p}">{t}</a>' for p, (t, _) in PAGES.items())
+    html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>{title} - Sample College</title></head>
+<body style="font-family:sans-serif;margin:0">
+<div style="background:{color};color:#fff;padding:8px 16px">Served by <b>{server_name}</b></div>
+<div style="padding:16px"><nav>{nav}</nav><h1>{title}</h1><p>{text}</p></div>
+</body></html>"""
+    return (200 if key in PAGES else 404), html
 
 
 class State:
@@ -109,6 +137,9 @@ def make_handler(state: State):
 
         def do_POST(self):
             url = urlparse(self.path)
+            if not url.path.startswith("/simulate/"):
+                self._drain_body()
+                return self._serve_page(url.path)
             q = {k: v[-1] for k, v in parse_qs(url.query).items()}
             try:
                 if url.path == "/simulate/delay":
@@ -127,6 +158,18 @@ def make_handler(state: State):
                 return self._send(400, {"error": str(e)})
             self._send(200, state.snapshot())
 
+        def _drain_body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+
+        def do_PUT(self):
+            self._drain_body()
+            self._serve_page(urlparse(self.path).path)
+
+        do_PATCH = do_PUT
+        do_DELETE = do_PUT
+
         def _serve_page(self, path: str):
             with state.lock:
                 state.active += 1
@@ -140,7 +183,8 @@ def make_handler(state: State):
                 if is_error:
                     self._send(500, {"error": "simulated failure", "server": state.name})
                 else:
-                    self._send(200, f"<h1>{state.name}</h1><p>Served {path}</p>", "text/html")
+                    status, html = render_page(state.name, path)
+                    self._send(status, html, "text/html; charset=utf-8")
             finally:
                 with state.lock:
                     state.active -= 1

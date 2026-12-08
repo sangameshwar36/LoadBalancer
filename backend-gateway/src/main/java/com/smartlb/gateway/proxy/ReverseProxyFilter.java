@@ -1,0 +1,263 @@
+package com.smartlb.gateway.proxy;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.smartlb.gateway.common.exception.ApiError;
+import com.smartlb.gateway.monitoring.MetricCollectionCoordinator;
+import com.smartlb.gateway.proxy.ProxyForwarder.Attempt;
+import com.smartlb.gateway.proxy.ProxyForwarder.ForwardRequest;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.http.HttpResponse;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * The Host-header reverse proxy. Every request whose path is not a management path ({@code /api/**},
+ * {@code /actuator/**}, {@code /h2-console/**}) is end-user traffic for a customer website:
+ * <ol>
+ *   <li>resolve the active website from the {@code Host} header (port stripped, lower-cased), else JSON 404;</li>
+ *   <li>pick a backend with the website's strategy ({@link ProxyRoutingService}), else JSON 503;</li>
+ *   <li>forward method, path, query, headers and body, adding {@code X-Forwarded-*};</li>
+ *   <li>on a connection error, timeout or 502/503/504: mark a passive failure on that backend and retry once on
+ *       the next-best backend before answering;</li>
+ *   <li>stream the backend's response back with {@code X-SmartLB-*} observability headers.</li>
+ * </ol>
+ * Implemented as a servlet filter registered ahead of Spring Security and Spring MVC
+ * ({@link ProxyConfig}), so proxied traffic needs no JWT, its body is never parsed, and the management API keeps
+ * its normal routing (including 405s).
+ */
+@Slf4j
+public class ReverseProxyFilter extends OncePerRequestFilter {
+
+    public static final String HDR_WEBSITE = "X-SmartLB-Website";
+    public static final String HDR_TARGET = "X-SmartLB-Target-Server";
+    public static final String HDR_SCORE = "X-SmartLB-Server-Score";
+    public static final String HDR_RETRIED = "X-SmartLB-Retried";
+
+    static final List<String> MANAGEMENT_PREFIXES = List.of("/api", "/actuator", "/h2-console");
+    static final Set<String> PROXIED_METHODS = Set.of("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
+
+    private final ProxyRoutingService routing;
+    private final ProxyForwarder forwarder;
+    private final TrafficStatsService traffic;
+    private final MetricCollectionCoordinator coordinator;
+    private final ProxyProperties props;
+    private final ObjectMapper json;
+
+    public ReverseProxyFilter(ProxyRoutingService routing, ProxyForwarder forwarder, TrafficStatsService traffic,
+                              MetricCollectionCoordinator coordinator, ProxyProperties props, ObjectMapper json) {
+        this.routing = routing;
+        this.forwarder = forwarder;
+        this.traffic = traffic;
+        this.coordinator = coordinator;
+        this.props = props;
+        this.json = json;
+    }
+
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        if (!PROXIED_METHODS.contains(request.getMethod())) {
+            return true;
+        }
+        String path = pathWithinApp(request);
+        for (String prefix : MANAGEMENT_PREFIXES) {
+            if (path.equals(prefix) || path.startsWith(prefix + "/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+            throws IOException, ServletException {
+        ResolvedRoute route;
+        try {
+            route = routing.resolve(request.getHeader("Host"));
+        } catch (ProxyRejectedException e) {
+            writeError(request, response, e.getStatus(), e.getMessage(), null);
+            return;
+        }
+
+        TrafficStatsService.WebsiteTraffic stats = traffic.website(route.websiteId());
+        stats.total.increment();
+
+        if (route.candidates().isEmpty()) {
+            stats.failed.increment();
+            writeError(request, response, HttpStatus.SERVICE_UNAVAILABLE, "No healthy backend servers available",
+                    route);
+            return;
+        }
+
+        byte[] body;
+        try {
+            body = readBody(request);
+        } catch (ProxyRejectedException e) {
+            stats.successful.increment(); // a client error, not a backend failure
+            writeError(request, response, e.getStatus(), e.getMessage(), route);
+            return;
+        }
+        ForwardRequest fwd = new ForwardRequest(request.getMethod(), pathAndQuery(request), headers(request), body,
+                request.getRemoteAddr(), request.getHeader("Host"), request.getScheme());
+
+        coordinator.recordRoutedRequest(route.websiteId());
+
+        RouteTarget primary = routing.selectPrimary(route);
+        Attempt attempt = send(primary, fwd, stats);
+        boolean retried = false;
+        if (attempt.isFailure(props.retryStatuses())) {
+            onFailure(attempt, stats);
+            Optional<RouteTarget> next = routing.selectRetry(route, primary);
+            if (next.isPresent()) {
+                log.debug("Retrying {} {} for {} on {} after {} from {}", fwd.method(), fwd.pathAndQuery(),
+                        route.websiteName(), next.get().serverName(), attempt.describe(), primary.serverName());
+                attempt.discard();
+                retried = true;
+                stats.retried.increment();
+                attempt = send(next.get(), fwd, stats);
+                if (attempt.isFailure(props.retryStatuses())) {
+                    onFailure(attempt, stats);
+                }
+            }
+        }
+        writeAttempt(request, response, route, attempt, retried, stats);
+    }
+
+    // ------------------------------------------------------------------ forwarding
+
+    private Attempt send(RouteTarget target, ForwardRequest fwd, TrafficStatsService.WebsiteTraffic stats) {
+        stats.server(target.serverId()).routed.increment();
+        return forwarder.forward(target, fwd);
+    }
+
+    private void onFailure(Attempt attempt, TrafficStatsService.WebsiteTraffic stats) {
+        stats.server(attempt.target().serverId()).failures.increment();
+        routing.recordPassiveFailure(attempt.target(), attempt.describe());
+    }
+
+    private void writeAttempt(HttpServletRequest request, HttpServletResponse response, ResolvedRoute route,
+                              Attempt attempt, boolean retried, TrafficStatsService.WebsiteTraffic stats)
+            throws IOException {
+        if (attempt.response() == null) {
+            stats.failed.increment();
+            HttpStatus status = attempt.timedOut() ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.BAD_GATEWAY;
+            String msg = attempt.timedOut() ? "Backend server timed out" : "Backend server unavailable";
+            setObservabilityHeaders(response, route, attempt.target(), retried);
+            writeError(request, response, status, msg, null);
+            return;
+        }
+
+        HttpResponse<InputStream> upstream = attempt.response();
+        int status = upstream.statusCode();
+        (status < 500 ? stats.successful : stats.failed).increment();
+
+        response.setStatus(status);
+        upstream.headers().map().forEach((name, values) -> {
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lower.startsWith(":") || ProxyForwarder.HOP_BY_HOP.contains(lower)
+                    || lower.startsWith("x-smartlb-")) {
+                return;
+            }
+            values.forEach(v -> response.addHeader(name, v));
+        });
+        upstream.headers().firstValueAsLong("content-length").ifPresent(response::setContentLengthLong);
+        setObservabilityHeaders(response, route, attempt.target(), retried);
+
+        try (InputStream in = upstream.body()) {
+            if ("HEAD".equals(request.getMethod())) {
+                return;
+            }
+            OutputStream out = response.getOutputStream();
+            in.transferTo(out);
+            out.flush();
+        } catch (IOException e) {
+            // Client went away, or the backend broke off mid-body; headers are already sent, nothing to retry.
+            log.debug("Proxy stream for {} {} aborted: {}", request.getMethod(), request.getRequestURI(),
+                    e.toString());
+        }
+    }
+
+    private static void setObservabilityHeaders(HttpServletResponse response, ResolvedRoute route,
+                                                RouteTarget target, boolean retried) {
+        response.setHeader(HDR_WEBSITE, route.websiteName());
+        response.setHeader(HDR_TARGET, target.serverName());
+        response.setHeader(HDR_SCORE, formatScore(target.aiScore()));
+        if (retried) {
+            response.setHeader(HDR_RETRIED, "true");
+        }
+    }
+
+    static String formatScore(double score) {
+        return String.valueOf(Math.round(score * 100) / 100.0);
+    }
+
+    // ------------------------------------------------------------------ request capture
+
+    private byte[] readBody(HttpServletRequest request) throws IOException {
+        long declared = request.getContentLengthLong();
+        if (declared > props.maxRequestBody()) {
+            throw tooLarge();
+        }
+        try (InputStream in = request.getInputStream()) {
+            byte[] data = in.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, props.maxRequestBody() + 1));
+            if (data.length > props.maxRequestBody()) {
+                throw tooLarge();
+            }
+            return data;
+        }
+    }
+
+    private ProxyRejectedException tooLarge() {
+        return new ProxyRejectedException(HttpStatus.PAYLOAD_TOO_LARGE,
+                "Request body exceeds " + props.maxRequestBody() + " bytes");
+    }
+
+    private static Map<String, List<String>> headers(HttpServletRequest request) {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        for (String name : Collections.list(request.getHeaderNames())) {
+            out.put(name, new ArrayList<>(Collections.list(request.getHeaders(name))));
+        }
+        return out;
+    }
+
+    private static String pathAndQuery(HttpServletRequest request) {
+        String path = request.getRequestURI(); // raw (still percent-encoded), as the client sent it
+        String q = request.getQueryString();
+        return q == null ? path : path + "?" + q;
+    }
+
+    private static String pathWithinApp(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        String ctx = request.getContextPath();
+        return ctx != null && !ctx.isEmpty() && uri.startsWith(ctx) ? uri.substring(ctx.length()) : uri;
+    }
+
+    // ------------------------------------------------------------------ errors
+
+    private void writeError(HttpServletRequest request, HttpServletResponse response, HttpStatus status,
+                            String message, ResolvedRoute route) throws IOException {
+        if (route != null && response.getHeader(HDR_WEBSITE) == null) {
+            response.setHeader(HDR_WEBSITE, route.websiteName());
+        }
+        response.setStatus(status.value());
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        response.setCharacterEncoding("UTF-8");
+        json.writeValue(response.getOutputStream(), ApiError.of(status, message, request.getRequestURI()));
+    }
+}
