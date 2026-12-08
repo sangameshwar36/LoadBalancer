@@ -39,7 +39,7 @@ FAILURE_DECAY = 0.85
 SOFTMAX_TEMPERATURE = 12.0
 DEGRADED_SCORE = 30.0
 
-UNROUTABLE = (ServerStatus.DOWN, ServerStatus.CIRCUIT_OPEN)
+UNROUTABLE = (ServerStatus.DOWN, ServerStatus.CIRCUIT_OPEN, ServerStatus.DRAINING, ServerStatus.PAUSED)
 
 # Neutral assumptions when a metric is missing (null = unknown, not zero).
 _DEFAULTS = dict(cpu=50.0, mem=50.0, latency=200.0, active=0, error=0.0)

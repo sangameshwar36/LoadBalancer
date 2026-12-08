@@ -1,7 +1,7 @@
 # SmartLB-AI containerized stack.
 #
 #   docker compose up --build -d                    # ml-engine :8000, gateway :8080, dashboard :5173
-#   docker compose --profile demo up --build -d     # ...plus the 3 sample college servers on :9001-9003
+#   docker compose --profile demo up --build -d     # ...plus the 5 sample college servers on :9001-9005
 #   docker compose --profile demo down              # stops everything; add -v to drop the H2 database
 #
 # Backend servers are reached through the Docker host: register them as http://host.docker.internal:<port>
@@ -76,6 +76,20 @@ services:
     command: ["--port", "9003", "--name", "Server-3"]
     ports:
       - "9003:9003"
+
+  demo-server-4:
+    profiles: [demo]
+    build: ./demo-backend
+    command: ["--port", "9004", "--name", "Server-4"]
+    ports:
+      - "9004:9004"
+
+  demo-server-5:
+    profiles: [demo]
+    build: ./demo-backend
+    command: ["--port", "9005", "--name", "Server-5"]
+    ports:
+      - "9005:9005"
 
 volumes:
   gateway-data:

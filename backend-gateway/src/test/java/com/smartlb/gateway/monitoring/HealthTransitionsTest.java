@@ -58,4 +58,17 @@ class HealthTransitionsTest {
         assertThat(HealthTransitions.onHealthSuccess(server)).isEqualTo(RECOVERED);
         assertThat(server.getStatus()).isEqualTo(ServerStatus.HEALTHY);
     }
+
+    @Test
+    void parkedServersAreNeverMovedByHealthResults() {
+        for (ServerStatus parked : new ServerStatus[]{ServerStatus.PAUSED, ServerStatus.DRAINING}) {
+            server.setStatus(parked);
+            server.setAiScore(0.0);
+            assertThat(HealthTransitions.onHealthSuccess(server)).isEqualTo(OK);
+            assertThat(server.getStatus()).isEqualTo(parked); // only a wake un-pauses
+            assertThat(HealthTransitions.onHealthFailure(server, 3)).isEqualTo(STILL_OPEN);
+            assertThat(server.getStatus()).isEqualTo(parked);
+            assertThat(server.getAiScore()).isZero();
+        }
+    }
 }

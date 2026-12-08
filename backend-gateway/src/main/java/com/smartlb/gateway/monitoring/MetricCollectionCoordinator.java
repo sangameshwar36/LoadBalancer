@@ -20,6 +20,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /**
  * Hybrid trigger for poll + rescore cycles. A website's pool is refreshed when either happens first:
@@ -127,6 +128,29 @@ public class MetricCollectionCoordinator {
     public PollCycleResult pollNow(UUID websiteId) {
         return runCycle(websiteId, PollTrigger.MANUAL, true).orElseThrow(() -> new ApiException(
                 HttpStatus.CONFLICT, "A poll cycle for this website is still running; try again shortly"));
+    }
+
+    /**
+     * Runs {@code action} holding the website's cycle lock (waiting for a running cycle), so it never interleaves
+     * with a poll cycle or autoscaling decision of the same pool. Used by manual pause / wake.
+     */
+    public <T> T runExclusive(UUID websiteId, Supplier<T> action) {
+        ReentrantLock lock = locks.computeIfAbsent(websiteId, k -> new ReentrantLock());
+        boolean acquired;
+        try {
+            acquired = lock.tryLock(MANUAL_LOCK_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            acquired = false;
+        }
+        if (!acquired) {
+            throw new ApiException(HttpStatus.CONFLICT, "A poll cycle for this website is still running; try again shortly");
+        }
+        try {
+            return action.get();
+        } finally {
+            lock.unlock();
+        }
     }
 
     // ------------------------------------------------------------------ cycle execution

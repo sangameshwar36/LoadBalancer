@@ -1,5 +1,6 @@
 package com.smartlb.gateway.website;
 
+import com.smartlb.gateway.common.exception.BadRequestException;
 import com.smartlb.gateway.common.exception.ConflictException;
 import com.smartlb.gateway.common.exception.NotFoundException;
 import com.smartlb.gateway.common.util.HostNormalizer;
@@ -8,7 +9,9 @@ import com.smartlb.gateway.domain.RoutingStrategy;
 import com.smartlb.gateway.domain.Website;
 import com.smartlb.gateway.repository.BackendServerRepository;
 import com.smartlb.gateway.repository.CustomerRepository;
+import com.smartlb.gateway.repository.ScalingEventLogRepository;
 import com.smartlb.gateway.repository.ServerMetricLogRepository;
+import com.smartlb.gateway.repository.TrafficEventRepository;
 import com.smartlb.gateway.repository.WebsiteRepository;
 import com.smartlb.gateway.security.CurrentCustomer;
 import com.smartlb.gateway.server.dto.BackendServerResponse;
@@ -42,6 +45,8 @@ public class WebsiteService {
     private final ServerMetricLogRepository metricLogRepository;
     private final CustomerRepository customerRepository;
     private final CurrentCustomer currentCustomer;
+    private final TrafficEventRepository trafficEventRepository;
+    private final ScalingEventLogRepository scalingEventLogRepository;
 
     @Transactional
     public WebsiteDetailResponse create(CreateWebsiteRequest req) {
@@ -103,15 +108,33 @@ public class WebsiteService {
         if (req.isActive() != null) {
             website.setIsActive(req.isActive());
         }
+        if (req.autoscalingEnabled() != null) {
+            website.setAutoscalingEnabled(req.autoscalingEnabled());
+        }
+        if (req.minActiveServers() != null) {
+            website.setMinActiveServers(req.minActiveServers());
+        }
+        if (req.maxActiveServers() != null) {
+            website.setMaxActiveServers(req.maxActiveServers());
+        }
+        if (req.cooldownSeconds() != null) {
+            website.setCooldownSeconds(req.cooldownSeconds());
+        }
+        if (website.getMinActiveServers() > website.getMaxActiveServers()) {
+            throw new BadRequestException(req.minActiveServers() != null ? "minActiveServers" : "maxActiveServers",
+                    "minActiveServers must not exceed maxActiveServers");
+        }
 
         return toDetail(saveCheckingDomain(website));
     }
 
-    /** Deletes the website, its backend servers (JPA cascade) and their metric logs (bulk delete). */
+    /** Deletes the website, its backend servers (JPA cascade), metric logs, traffic events and scaling logs. */
     @Transactional
     public void delete(UUID websiteId) {
         Website website = findOwned(websiteId);
         metricLogRepository.deleteAllByWebsiteId(website.getId());
+        trafficEventRepository.deleteAllByWebsiteId(website.getId());
+        scalingEventLogRepository.deleteAllByWebsiteId(website.getId());
         websiteRepository.delete(website);
     }
 

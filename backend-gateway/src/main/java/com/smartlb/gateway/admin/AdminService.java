@@ -52,7 +52,9 @@ public class AdminService {
         long degraded = byStatus.getOrDefault(ServerStatus.DEGRADED, 0L);
         long down = byStatus.getOrDefault(ServerStatus.DOWN, 0L);
         long circuitOpen = byStatus.getOrDefault(ServerStatus.CIRCUIT_OPEN, 0L);
-        long totalServers = healthy + degraded + down + circuitOpen;
+        long draining = byStatus.getOrDefault(ServerStatus.DRAINING, 0L);
+        long paused = byStatus.getOrDefault(ServerStatus.PAUSED, 0L);
+        long totalServers = healthy + degraded + down + circuitOpen + draining + paused;
 
         TrafficStatsService.PlatformTraffic t = trafficStats.totals();
         return new AdminOverviewResponse(
@@ -61,7 +63,7 @@ public class AdminService {
                 websiteRepository.count(),
                 websiteRepository.countByIsActiveTrue(),
                 new AdminOverviewResponse.Servers(totalServers, healthy, degraded, down, circuitOpen,
-                        totalServers - healthy),
+                        degraded + down + circuitOpen, draining, paused),
                 new AdminOverviewResponse.Traffic(t.since(), t.totalRequests(), t.successfulResponses(),
                         t.failedResponses(), t.retriedRequests()),
                 Instant.now());

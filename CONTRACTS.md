@@ -1,6 +1,6 @@
 # SmartLB-AI — Locked Shared JSON Contracts
 
-**Status: LOCKED (v1.3).** Every component (backend servers, `backend-gateway`, `ml-engine`, dashboard) codes against
+**Status: LOCKED (v1.4).** Every component (backend servers, `backend-gateway`, `ml-engine`, dashboard) codes against
 these shapes. A breaking change requires a new version section here, not an in-place edit.
 
 | Version | Change |
@@ -9,6 +9,7 @@ these shapes. A breaking change requires a new version section here, not an in-p
 | v1.1 | Additive: optional `servers[].history` in `POST /score`; gateway timeouts and the health state machine (§4) documented |
 | v1.2 | Additive: reverse proxy behaviour, `X-SmartLB-*` headers and passive failures (§5); `GET /api/websites/{id}/traffic` (§6) |
 | v1.3 | Additive: backend URL (SSRF) policy (§5.1); hop-by-hop headers stripped from responses too, `PROXY_MAX_REQUEST_BODY` (§5) |
+| v1.4 | Additive: `DRAINING` / `PAUSED` server states; `POST /predict-scale` (§7); autoscaling lifecycle, backend `/lifecycle/*` hooks and management API (§8) |
 
 General rules for all contracts:
 
@@ -327,3 +328,118 @@ Counters are in memory, per gateway process, since `since` (first request after 
 | `servers[].routedRequests` | Forward attempts sent to the server |
 | `servers[].failedAttempts` | Of those, connection errors / timeouts / `502`–`504` |
 | `servers[].percentage` | `routedRequests / totalRoutedAttempts × 100`, 2 decimals (`0` when no traffic) |
+
+---
+
+## 7. `POST /predict-scale` — `backend-gateway` ➜ `ml-engine` (v1.4)
+
+`POST {ML_ENGINE_URL}/predict-scale` (same base URL and timeout as `/score`), once per poll interval per website
+with autoscaling enabled, after its poll cycle. Model: `ml-engine/app/autoscaler.py` (README "AI-driven autoscaling").
+
+### Request (snake_case)
+
+```json
+{
+  "request_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+  "website_id": "3f1c2a7e-7d0b-4a51-9b7e-0d6f1b2c3d4e",
+  "servers": [
+    { "server_id": "1111...", "server_name": "Server-1", "status": "HEALTHY", "current_score": 82.4,
+      "consecutive_failures": 0,
+      "metrics": { "cpu_usage": 48.0, "memory_usage": 45.0, "response_time_ms": 190.0, "active_requests": 30,
+                   "error_rate": 0.0, "recorded_at": "2026-12-08T10:15:30Z" },
+      "history": [ { "cpu_usage": 47.0, "response_time_ms": 160.0, "...": "..." } ],
+      "baseline_response_time_ms": 40.0 },
+    { "server_id": "4444...", "server_name": "Server-4", "status": "PAUSED", "current_score": 0.0,
+      "consecutive_failures": 0, "history": [] }
+  ],
+  "rps_history": [60.0, 66.0, 72.0, 80.0, 88.0, 96.0],
+  "sample_interval_seconds": 5.0,
+  "lookahead_seconds": 60.0,
+  "min_active_servers": 2,
+  "max_active_servers": 5,
+  "scheduled_events": [
+    { "event_name": "Seasonal Sale", "start_time": "2026-12-08T11:00:00Z", "end_time": "2026-12-08T15:00:00Z",
+      "pre_warm_minutes": 15, "target_min_servers": 4, "expected_traffic_multiplier": 3.0 }
+  ],
+  "topology_changed_at": "2026-12-08T10:14:05Z",
+  "now": "2026-12-08T10:15:31Z"
+}
+```
+
+| Field | Notes |
+|---|---|
+| `servers[]` | Every server of the website, 1–256, any status. `HEALTHY`/`DEGRADED` are the active pool; `PAUSED` are wake candidates; `DRAINING` blocks another scale-down |
+| `servers[].metrics` / `history` | As in §2 (EMA-smoothed / up to 12 raw samples, oldest first); only for active servers |
+| `servers[].baseline_response_time_ms` | Optional: lowest mean latency in the last 30 min (unloaded service time) |
+| `rps_history` | Website request rate, one sample per poll interval, oldest first (up to 24) |
+| `min_active_servers` / `max_active_servers` | `Website` policy bounds |
+| `scheduled_events[]` | `TrafficEvent`s that have not ended |
+| `topology_changed_at` | Last scaling action; saturation history older than this is ignored for trends. Optional |
+| `now` | Evaluation time; optional (engine clock) |
+
+### Response `200 OK` (camelCase, as specified for autoscaling)
+
+```json
+{ "action": "SCALE_UP", "targetServerIds": ["4444..."], "currentSaturation": 0.65, "predictedSaturation": 0.86,
+  "predictedRps": 165.1, "currentRps": 130.0, "confidence": 0.92, "reason": "SATURATION_KNEE_SCALE_UP",
+  "explanation": "Pool is at its latency knee (...)", "modelVersion": "saturation-matrix-holt-1.0",
+  "evaluatedAt": "2026-12-08T10:15:31Z", "activeServers": 3, "pausedServers": 2, "desiredActiveServers": 5,
+  "latencyElasticity": 3.15, "kneeSaturation": 0.5, "comfortSaturation": 0.2, "activeEvent": null,
+  "servers": [ { "serverId": "1111...", "serverName": "Server-1", "status": "HEALTHY", "saturation": 0.66,
+                 "components": { "cpu": 0.5, "memory": 0.09, "latency": 0.79, "concurrency": 0.79, "errors": 0.0 } } ] }
+```
+
+| `action` | `reason` | `targetServerIds` |
+|---|---|---|
+| `SCALE_UP` | `POLICY_MIN_ACTIVE_SERVERS`, `PREDICTIVE_SCHEDULED_EVENT`, `SATURATION_KNEE_SCALE_UP`, `PREDICTIVE_SURGE` | `PAUSED` servers to wake, in order |
+| `SCALE_DOWN` | `POLICY_MAX_ACTIVE_SERVERS`, `EXCESS_CAPACITY_SCALE_DOWN` | exactly one active server to drain and pause |
+| `HOLD` | `STABLE`, `AT_MAX_CAPACITY`, `INSUFFICIENT_DATA` | empty |
+
+Saturations are fractions 0–1. `422` on validation errors. Unreachable / error ⇒ the gateway's policy-only fallback
+(`source: FALLBACK`, `reason` `ML_ENGINE_UNAVAILABLE` unless a min/max bound or event floor applies).
+
+Python mirror: `ml-engine/app/schemas.py`. Java mirrors: `contract/PredictScaleRequest.java`, `PredictScaleResponse.java`.
+
+---
+
+## 8. Autoscaling lifecycle (gateway, v1.4)
+
+### Server states
+
+| Status | Routed | Probed (`/health`, `/metrics`) | Sent to `/score` | `aiScore` |
+|---|---|---|---|---|
+| `DRAINING` | no (new requests) | no | no | 0 |
+| `PAUSED` | no | no | no | 0 |
+
+Health results never move a server out of `DRAINING`/`PAUSED` (§4 does not apply); only a wake does.
+
+### Transitions
+
+* **Scale-down / pause:** `HEALTHY|DEGRADED → DRAINING`, wait until the gateway has no request in flight to it or
+  `smartlb.autoscaling.drain-timeout` (3 s), then `POST {baseUrl}/lifecycle/pause`, then `PAUSED`.
+  `DOWN|CIRCUIT_OPEN → PAUSED` directly. The last routable server cannot be paused (`409`).
+* **Scale-up / wake:** `POST {baseUrl}/lifecycle/resume`, then `GET healthEndpoint`: 2xx ⇒ `HEALTHY`,
+  `aiScore = 50`; failure ⇒ `CIRCUIT_OPEN` (the recovery probe brings it back).
+* The `/lifecycle/*` calls are best effort (timeout `smartlb.autoscaling.lifecycle-timeout`, 1.5 s): any error,
+  including `404`, is ignored, so servers without the hooks still work. They obey the URL policy (§5.1).
+  Any `2xx` is an acknowledgement; the body is not read.
+* Scale-downs wait `Website.cooldownSeconds` after the last scaling action (automatic or manual); scale-ups wait
+  only `scale-up-settle` (10 s) after the previous automatic scale-up.
+
+### Management API (JWT, tenant-scoped, camelCase)
+
+| Method + path | Body / result |
+|---|---|
+| `PUT /api/websites/{id}` | adds `autoscalingEnabled` (default `false`), `minActiveServers` (1–256, default 2), `maxActiveServers` (1–256, default 5), `cooldownSeconds` (0–3600, default 25); `min > max` ⇒ `400`. Also returned by `GET /api/websites[/{id}]` |
+| `GET /api/websites/{id}/autoscaling` | policy, `activeServers`, `drainingServers`, `pausedServers`, `cooldownRemainingSeconds`, `rpsHistory`, `lastDecision` (latest evaluation incl. `HOLD`, with `source` and `outcome`: `APPLIED`, `NO_ACTION`, `COOLDOWN`, `SETTLING`, `REJECTED`) |
+| `GET /api/websites/{id}/scaling-events?limit=50` | applied actions, newest first: `timestamp`, `action`, `trigger` (`AUTOSCALER`/`MANUAL`), `serverName`, `resultingStatus`, `currentSaturation`, `predictedSaturation`, `predictedRps`, `confidence`, `reason`, `explanation` (kept 7 days) |
+| `POST /api/websites/{id}/traffic-events` | `{eventName, startTime, endTime, preWarmMinutes=15, targetMinServers=1, expectedTrafficMultiplier=1.0}` ⇒ `201` with `id` and `phase` (`SCHEDULED`, `PRE_WARMING`, `ACTIVE`, `ENDED`); `endTime` must be after `startTime` and in the future |
+| `GET /api/websites/{id}/traffic-events` | all events, by `startTime` |
+| `DELETE /api/websites/{id}/traffic-events/{eventId}` | `204` |
+| `POST /api/websites/{id}/servers/{serverId}/pause` | drain + pause now; `409` if already parked or the last routable server |
+| `POST /api/websites/{id}/servers/{serverId}/wake` | resume + health check; `409` unless `PAUSED` |
+
+### Backend hooks (optional, demo-backend implements them)
+
+`POST /lifecycle/pause` and `POST /lifecycle/resume` answer `2xx`. While paused the demo backend reports
+`"paused": true` in `/health` (still `200`) and `/metrics` (idle usage); unknown fields are ignored (§1).

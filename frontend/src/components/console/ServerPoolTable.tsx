@@ -7,12 +7,25 @@ interface Props {
   servers: ServerLatestMetrics[];
   colors: Map<string, string>;
   onRemove: (server: ServerLatestMetrics) => Promise<void>;
+  /** Manual autoscaling overrides; the buttons are hidden when not given. */
+  onPause?: (server: ServerLatestMetrics) => Promise<void>;
+  onWake?: (server: ServerLatestMetrics) => Promise<void>;
   domainHost?: string;
 }
 
-export function ServerPoolTable({ servers, colors, onRemove, domainHost }: Props) {
+export function ServerPoolTable({ servers, colors, onRemove, onPause, onWake, domainHost }: Props) {
   const [removing, setRemoving] = useState<ServerLatestMetrics | null>(null);
   const [busy, setBusy] = useState(false);
+  const [lifecycleBusy, setLifecycleBusy] = useState<string | null>(null);
+
+  async function lifecycle(s: ServerLatestMetrics, fn: (s: ServerLatestMetrics) => Promise<void>) {
+    setLifecycleBusy(s.serverId);
+    try {
+      await fn(s);
+    } finally {
+      setLifecycleBusy(null);
+    }
+  }
 
   if (servers.length === 0) {
     return (
@@ -63,8 +76,10 @@ export function ServerPoolTable({ servers, colors, onRemove, domainHost }: Props
             {servers.map((s) => {
               const m = s.metrics;
               const unavailable = s.status === 'DOWN' || s.status === 'CIRCUIT_OPEN';
+              const parked = s.status === 'PAUSED' || s.status === 'DRAINING';
+              const rowClass = unavailable ? 'bg-red-50/40' : parked ? 'bg-slate-50/80 text-slate-500' : 'hover:bg-slate-50';
               return (
-                <tr key={s.serverId} className={unavailable ? 'bg-red-50/40' : 'hover:bg-slate-50'}>
+                <tr key={s.serverId} className={rowClass} data-status={s.status}>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-2">
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: colors.get(s.serverId) }} aria-hidden="true" />
@@ -77,7 +92,13 @@ export function ServerPoolTable({ servers, colors, onRemove, domainHost }: Props
                   <td className="px-4 py-3">
                     <StatusBadge status={s.status} />
                     <div className="mt-1 text-[0.7rem] text-slate-400" title="Last health check">
-                      {s.lastCheckedAt ? `checked ${fmtTime(s.lastCheckedAt)}` : 'not checked yet'}
+                      {parked
+                        ? s.status === 'PAUSED'
+                          ? 'standby · not routed or probed'
+                          : 'finishing in-flight requests'
+                        : s.lastCheckedAt
+                          ? `checked ${fmtTime(s.lastCheckedAt)}`
+                          : 'not checked yet'}
                     </div>
                   </td>
                   <td className="px-4 py-3">
@@ -91,9 +112,33 @@ export function ServerPoolTable({ servers, colors, onRemove, domainHost }: Props
                     {fmtInt(s.consecutiveFailures)}
                   </td>
                   <td className="px-4 py-3 text-right">
-                    <Button variant="danger" className="px-2.5 py-1.5 text-xs" onClick={() => setRemoving(s)}>
-                      Remove
-                    </Button>
+                    <div className="flex justify-end gap-2">
+                      {onWake && s.status === 'PAUSED' && (
+                        <Button
+                          variant="secondary"
+                          className="px-2.5 py-1.5 text-xs"
+                          busy={lifecycleBusy === s.serverId}
+                          onClick={() => lifecycle(s, onWake)}
+                          aria-label={`Wake ${s.serverName}`}
+                        >
+                          Wake
+                        </Button>
+                      )}
+                      {onPause && s.status !== 'PAUSED' && s.status !== 'DRAINING' && (
+                        <Button
+                          variant="secondary"
+                          className="px-2.5 py-1.5 text-xs"
+                          busy={lifecycleBusy === s.serverId}
+                          onClick={() => lifecycle(s, onPause)}
+                          aria-label={`Pause ${s.serverName}`}
+                        >
+                          Pause
+                        </Button>
+                      )}
+                      <Button variant="danger" className="px-2.5 py-1.5 text-xs" onClick={() => setRemoving(s)}>
+                        Remove
+                      </Button>
+                    </div>
                   </td>
                 </tr>
               );

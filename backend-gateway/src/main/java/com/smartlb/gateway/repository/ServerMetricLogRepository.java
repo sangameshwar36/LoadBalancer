@@ -22,6 +22,11 @@ public interface ServerMetricLogRepository extends JpaRepository<ServerMetricLog
 
     long countByBackendServerId(UUID backendServerId);
 
+    /** Lowest mean latency the server reported since {@code since}: its unloaded service time (autoscaler). */
+    @Query("select min(m.responseTimeMs) from ServerMetricLog m "
+            + "where m.backendServer.id = :serverId and m.recordedAt >= :since and m.responseTimeMs > 0")
+    Double findMinResponseTimeSince(@Param("serverId") UUID serverId, @Param("since") Instant since);
+
     /** Bulk delete before a backend server is removed (one statement, no entity loading). */
     @Modifying(flushAutomatically = true)
     @Query("delete from ServerMetricLog m where m.backendServer.id = :serverId")

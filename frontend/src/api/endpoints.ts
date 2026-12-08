@@ -4,11 +4,15 @@ import type {
   AdminOverview,
   AdminWebsite,
   AuthResponse,
+  AutoscalingStatus,
   BackendServer,
+  CreateTrafficEventRequest,
   CreateServerRequest,
   CreateWebsiteRequest,
   Customer,
   PollNowResponse,
+  ScalingEvent,
+  TrafficEvent,
   UpdateWebsiteRequest,
   WebsiteDetail,
   WebsiteLatestMetrics,
@@ -48,6 +52,22 @@ export const api = {
     apiRequest<PollNowResponse>(`/api/websites/${id(websiteId)}/poll-now`, { method: 'POST' }),
   traffic: (websiteId: string, signal?: AbortSignal) =>
     apiRequest<WebsiteTraffic>(`/api/websites/${id(websiteId)}/traffic`, { signal }),
+
+  // AI autoscaling
+  autoscaling: (websiteId: string, signal?: AbortSignal) =>
+    apiRequest<AutoscalingStatus>(`/api/websites/${id(websiteId)}/autoscaling`, { signal }),
+  scalingEvents: (websiteId: string, limit = 30, signal?: AbortSignal) =>
+    apiRequest<ScalingEvent[]>(`/api/websites/${id(websiteId)}/scaling-events?limit=${limit}`, { signal }),
+  trafficEvents: (websiteId: string, signal?: AbortSignal) =>
+    apiRequest<TrafficEvent[]>(`/api/websites/${id(websiteId)}/traffic-events`, { signal }),
+  createTrafficEvent: (websiteId: string, req: CreateTrafficEventRequest) =>
+    apiRequest<TrafficEvent>(`/api/websites/${id(websiteId)}/traffic-events`, { method: 'POST', body: req }),
+  deleteTrafficEvent: (websiteId: string, eventId: string) =>
+    apiRequest<void>(`/api/websites/${id(websiteId)}/traffic-events/${id(eventId)}`, { method: 'DELETE' }),
+  pauseServer: (websiteId: string, serverId: string) =>
+    apiRequest<BackendServer>(`/api/websites/${id(websiteId)}/servers/${id(serverId)}/pause`, { method: 'POST' }),
+  wakeServer: (websiteId: string, serverId: string) =>
+    apiRequest<BackendServer>(`/api/websites/${id(websiteId)}/servers/${id(serverId)}/wake`, { method: 'POST' }),
 
   // Platform admin (ADMIN role; a CUSTOMER token gets 403).
   adminOverview: (signal?: AbortSignal) => apiRequest<AdminOverview>('/api/admin/overview', { signal }),
