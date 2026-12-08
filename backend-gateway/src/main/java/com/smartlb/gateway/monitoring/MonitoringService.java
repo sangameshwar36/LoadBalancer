@@ -69,7 +69,11 @@ public class MonitoringService {
         return new PollNowResponse(cycle, latest(ownedId));
     }
 
-    private ServerLatestMetrics latestFor(BackendServer b) {
+    /**
+     * Live view of one backend: EMA-smoothed metrics if the poller has them, else the last stored sample.
+     * Not tenant-checked; callers must already have authorized access to {@code b}.
+     */
+    public ServerLatestMetrics latestFor(BackendServer b) {
         String source = null;
         MetricValues metrics = null;
         var smoothed = smoother.get(b.getId(), b.getBaseUrl());

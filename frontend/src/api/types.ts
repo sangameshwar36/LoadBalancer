@@ -3,11 +3,13 @@
 export type RoutingStrategy = 'AI_WEIGHTED' | 'ROUND_ROBIN';
 export type ServerStatus = 'HEALTHY' | 'DEGRADED' | 'DOWN' | 'CIRCUIT_OPEN';
 
+export type Role = 'CUSTOMER' | 'ADMIN';
+
 export interface Customer {
   id: string;
   name: string;
   email: string;
-  role: string;
+  role: Role;
   createdAt: string;
   updatedAt: string;
 }
@@ -149,6 +151,59 @@ export interface WebsiteTraffic {
   retriedRequests: number;
   totalRoutedAttempts: number;
   servers: ServerTraffic[];
+}
+
+// ---- Platform admin (/api/admin/**, ADMIN role only)
+
+export interface AdminOverview {
+  totalCustomers: number;
+  totalAdmins: number;
+  totalWebsites: number;
+  activeWebsites: number;
+  servers: { total: number; healthy: number; degraded: number; down: number; circuitOpen: number; unhealthy: number };
+  /** In-memory counters since the gateway started (`since` is null before the first routed request). */
+  traffic: { since: string | null; totalRequests: number; successfulResponses: number; failedResponses: number; retriedRequests: number };
+  generatedAt: string;
+}
+
+export interface AdminServer {
+  id: string;
+  serverName: string;
+  baseUrl: string;
+  status: ServerStatus;
+  aiScore: number;
+  consecutiveFailures: number;
+  lastCheckedAt: string | null;
+  routedRequests: number;
+  metricsSource: 'SMOOTHED' | 'RAW' | null;
+  metrics: MetricValues | null;
+}
+
+export interface AdminWebsite {
+  id: string;
+  name: string;
+  domainHost: string;
+  routingStrategy: RoutingStrategy;
+  isActive: boolean;
+  customerId: string;
+  customerName: string;
+  customerEmail: string;
+  serverCount: number;
+  healthyServerCount: number;
+  totalRequests: number;
+  servers: AdminServer[];
+  createdAt: string;
+}
+
+export interface AdminCustomer {
+  id: string;
+  name: string;
+  email: string;
+  role: Role;
+  websiteCount: number;
+  serverCount: number;
+  healthyServerCount: number;
+  createdAt: string;
 }
 
 /** CONTRACTS.md §3 error body. */

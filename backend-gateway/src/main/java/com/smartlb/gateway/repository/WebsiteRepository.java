@@ -26,6 +26,17 @@ public interface WebsiteRepository extends JpaRepository<Website, UUID> {
     @EntityGraph(attributePaths = "backendServers")
     Optional<Website> findByDomainHostIgnoreCaseAndIsActiveTrue(String domainHost);
 
+    /** Platform admin: every website of every tenant with its owner and pool, oldest first. */
+    @Query("""
+            select distinct w from Website w
+            join fetch w.customer
+            left join fetch w.backendServers
+            order by w.createdAt asc
+            """)
+    List<Website> findAllWithOwnerAndServers();
+
+    long countByIsActiveTrue();
+
     @Query("select w.id from Website w where w.isActive = true")
     List<UUID> findActiveWebsiteIds();
 

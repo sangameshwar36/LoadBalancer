@@ -41,4 +41,14 @@ public interface BackendServerRepository extends JpaRepository<BackendServer, UU
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select b from BackendServer b where b.id = :id")
     Optional<BackendServer> findByIdForUpdate(@Param("id") UUID id);
+
+    /** Platform admin: backend server totals per status across all tenants. */
+    @Query("select b.status as status, count(b) as total from BackendServer b group by b.status")
+    List<StatusCount> countByStatus();
+
+    interface StatusCount {
+        ServerStatus getStatus();
+
+        Long getTotal();
+    }
 }

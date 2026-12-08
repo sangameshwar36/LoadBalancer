@@ -1,5 +1,8 @@
 import { apiRequest } from './client';
 import type {
+  AdminCustomer,
+  AdminOverview,
+  AdminWebsite,
   AuthResponse,
   BackendServer,
   CreateServerRequest,
@@ -45,4 +48,9 @@ export const api = {
     apiRequest<PollNowResponse>(`/api/websites/${id(websiteId)}/poll-now`, { method: 'POST' }),
   traffic: (websiteId: string, signal?: AbortSignal) =>
     apiRequest<WebsiteTraffic>(`/api/websites/${id(websiteId)}/traffic`, { signal }),
+
+  // Platform admin (ADMIN role; a CUSTOMER token gets 403).
+  adminOverview: (signal?: AbortSignal) => apiRequest<AdminOverview>('/api/admin/overview', { signal }),
+  adminWebsites: (signal?: AbortSignal) => apiRequest<AdminWebsite[]>('/api/admin/websites', { signal }),
+  adminCustomers: (signal?: AbortSignal) => apiRequest<AdminCustomer[]>('/api/admin/customers', { signal }),
 };

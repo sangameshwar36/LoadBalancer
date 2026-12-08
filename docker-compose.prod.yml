@@ -37,6 +37,9 @@ services:
       # false = tenants cannot register loopback/private-network backends (SSRF guard). Set true only when your
       # backend pools live in the same private network as this VM.
       SMARTLB_ALLOW_PRIVATE_BACKENDS: ${SMARTLB_ALLOW_PRIVATE_BACKENDS:-false}
+      # Optional bootstrap admin (Admin Console); skipped when empty. See deploy/prod.env.example.
+      SMARTLB_ADMIN_EMAIL: ${SMARTLB_ADMIN_EMAIL:-}
+      SMARTLB_ADMIN_PASSWORD: ${SMARTLB_ADMIN_PASSWORD:-}
       SERVER_FORWARD_HEADERS_STRATEGY: native   # trust X-Forwarded-* from Caddy (a private-network peer)
     extra_hosts: !reset []
     depends_on:
