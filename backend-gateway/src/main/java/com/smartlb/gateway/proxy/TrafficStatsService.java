@@ -27,6 +27,26 @@ public class TrafficStatsService {
         return websites.get(websiteId);
     }
 
+    /** Platform-wide totals over every website seen since start-up (includes websites deleted since). */
+    public PlatformTraffic totals() {
+        long total = 0, successful = 0, failed = 0, retried = 0;
+        Instant since = null;
+        for (WebsiteTraffic t : websites.values()) {
+            total += t.total();
+            successful += t.successful();
+            failed += t.failed();
+            retried += t.retried();
+            if (since == null || t.since().isBefore(since)) {
+                since = t.since();
+            }
+        }
+        return new PlatformTraffic(since, total, successful, failed, retried);
+    }
+
+    public record PlatformTraffic(Instant since, long totalRequests, long successfulResponses,
+                                  long failedResponses, long retriedRequests) {
+    }
+
     public void forget(UUID websiteId) {
         websites.remove(websiteId);
     }

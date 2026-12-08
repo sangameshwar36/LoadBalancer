@@ -8,9 +8,11 @@ Vite + React 19 + TypeScript + Tailwind CSS 4 (charts: Recharts). Dev server on 
 | `/login`, `/register` | Sign in / create an account (`POST /api/auth/login`, `POST /api/auth/register`) |
 | `/dashboard` | My websites: name, domain host, routing strategy, healthy / total servers, active state; register and delete websites |
 | `/websites/:websiteId` | Load balancer console: strategy and active toggles, **Poll & rescore now**, live server pool (refreshes every 5 s), add / remove servers, traffic share chart, response-time and AI-score history charts |
+| `/admin` | **Admin Console** (`ADMIN` role only, linked in the top bar): platform KPI cards (tenants, websites, servers, healthy / unhealthy, routed traffic) and an explorer of every tenant's backend servers, grouped by tenant and domain, searchable and filterable by tenant and status. Refreshes every 10 s. Local dev admin: `superadmin@smartlb.local` / `AdminChangeMe123!` |
 
 The JWT is kept in `localStorage` (`smartlb.token`) and sent as `Authorization: Bearer <token>` on every API
-call. Any `401` from an authenticated call clears it and returns to `/login`. Error messages and per-field
+call. The account's `role` (from `customer.role` in the login/register response) is kept with it; a `CUSTOMER`
+opening `/admin` is sent back to `/dashboard`, and the gateway answers `403` on `/api/admin/**` anyway. Any `401` from an authenticated call clears it and returns to `/login`. Error messages and per-field
 validation errors come from the gateway's error body (CONTRACTS.md §3).
 
 Empty states and outages:

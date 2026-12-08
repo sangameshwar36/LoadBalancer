@@ -2,13 +2,16 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { useNavigate } from 'react-router-dom';
 import { setUnauthorizedHandler, tokenStore } from '../api/client';
 import { api } from '../api/endpoints';
-import type { AuthResponse, Customer } from '../api/types';
+import type { AuthResponse, Customer, Role } from '../api/types';
 
 const CUSTOMER_KEY = 'smartlb.customer';
 const EXPIRES_KEY = 'smartlb.expiresAt';
 
 interface AuthState {
   customer: Customer | null;
+  /** From the login/register response (`customer.role`); null when signed out. */
+  role: Role | null;
+  isAdmin: boolean;
   isAuthenticated: boolean;
   /** True after a 401 ended the session (shown on the login page). */
   sessionExpired: boolean;
@@ -83,6 +86,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value = useMemo<AuthState>(
     () => ({
       customer,
+      role: authed ? (customer?.role ?? null) : null,
+      isAdmin: authed && customer?.role === 'ADMIN',
       isAuthenticated: authed,
       sessionExpired,
       login: async (email, password) => accept(await api.login(email, password)),

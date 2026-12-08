@@ -69,6 +69,13 @@ smartlb:
       secret: ${JWT_SECRET:mAXLO73BFCD7WZY/a9EjmAiHa7lLQAoeFlj0Mw5L9aFwenJdCvC4z6JrDXLG/I+N}
       expiration: ${JWT_EXPIRATION:24h}
       issuer: smartlb-gateway
+  admin:
+    # Bootstrap platform admin (Role.ADMIN), created on startup only if no account with this email exists.
+    # DEV DEFAULTS - change the password after first login. The postgres profile has no defaults.
+    seed-enabled: ${SMARTLB_ADMIN_SEED_ENABLED:true}
+    email: ${SMARTLB_ADMIN_EMAIL:superadmin@smartlb.local}
+    password: ${SMARTLB_ADMIN_PASSWORD:AdminChangeMe123!}
+    name: ${SMARTLB_ADMIN_NAME:Platform Admin}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
   ml-engine:

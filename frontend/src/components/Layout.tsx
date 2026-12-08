@@ -4,7 +4,9 @@ import { Button } from './ui';
 import { GatewayStatusBanner } from './GatewayStatusBanner';
 
 export function Layout() {
-  const { customer, logout } = useAuth();
+  const { customer, isAdmin, logout } = useAuth();
+  const navClass = ({ isActive }: { isActive: boolean }) =>
+    `rounded-md px-3 py-1.5 font-medium ${isActive ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:text-slate-900'}`;
   return (
     <div className="min-h-screen">
       <header className="border-b border-slate-200 bg-white">
@@ -14,19 +16,24 @@ export function Layout() {
             SmartLB-AI
           </Link>
           <nav className="flex items-center gap-1 text-sm">
-            <NavLink
-              to="/dashboard"
-              className={({ isActive }) =>
-                `rounded-md px-3 py-1.5 font-medium ${isActive ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:text-slate-900'}`
-              }
-            >
+            <NavLink to="/dashboard" className={navClass}>
               My websites
             </NavLink>
+            {isAdmin && (
+              <NavLink to="/admin" className={navClass}>
+                Admin Console
+              </NavLink>
+            )}
           </nav>
           <div className="flex items-center gap-3 text-sm">
             {customer && (
               <span className="hidden text-slate-600 sm:inline" title={customer.email}>
                 {customer.name}
+                {isAdmin && (
+                  <span className="ml-2 rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-800 ring-1 ring-inset ring-violet-600/30">
+                    Admin
+                  </span>
+                )}
               </span>
             )}
             <Button variant="secondary" onClick={logout}>

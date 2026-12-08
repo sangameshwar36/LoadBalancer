@@ -222,6 +222,7 @@ Useful options: `--rps 20`, `--duration 45`, `--chaos-delay-ms 3000`, `--chaos-s
 | Cloud metadata endpoints (`169.254.0.0/16`, `fd00:ec2::254`, also as IPv4-mapped IPv6) | always blocked | always blocked |
 | JWT signing key | dev key in `application.yml` (override with `JWT_SECRET`) | `${JWT_SECRET}` with **no fallback**: startup fails with a clear message if it is missing |
 | H2 console | on (`H2_CONSOLE_ENABLED`) | off, not overridable |
+| Bootstrap platform admin | `superadmin@smartlb.local` / `AdminChangeMe123!` seeded on startup (warning logged) | none unless `SMARTLB_ADMIN_EMAIL` and `SMARTLB_ADMIN_PASSWORD` are set |
 | Proxy request body | 10 MiB (`PROXY_MAX_REQUEST_BODY`), larger is `413` before anything is forwarded | same; Caddy enforces the same limit in front |
 | Request headers | 16 KB total (`server.max-http-request-header-size`) | same |
 
@@ -436,6 +437,8 @@ H2 console: <http://localhost:8080/h2-console>, JDBC URL
 | `PROXY_MAX_REQUEST_BODY` | `10485760` (10 MiB) | Largest proxied request body in bytes; larger is `413` |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Dashboard origin(s), comma-separated |
 | `H2_CONSOLE_ENABLED` | `true` | Local dev only; always off with the `postgres` profile |
+| `SMARTLB_ADMIN_EMAIL`, `SMARTLB_ADMIN_PASSWORD` | `superadmin@smartlb.local` / `AdminChangeMe123!` (empty with `postgres`) | Bootstrap `ADMIN` account, created on startup only if no account with that email exists. Blank = skip |
+| `SMARTLB_ADMIN_SEED_ENABLED` | `true` | `false` turns the admin seeder off |
 
 Switch to PostgreSQL:
 
@@ -694,6 +697,28 @@ To remove the entry later, delete the `sample-clg.local` line from `/etc/hosts`.
 Tokens are HS256, `sub` = customer UUID, plus `email`, `role`, `iss=smartlb-gateway`. Each request re-loads the
 customer, so a deleted account's token stops working at once.
 
+### Platform admin API (`ADMIN` role)
+
+Accounts have a `role`: `CUSTOMER` (every self-registered tenant) or `ADMIN`. Registration always creates
+`CUSTOMER`; the only way to get an `ADMIN` is the startup seeder (`admin/AdminAccountSeeder`), which creates
+`SMARTLB_ADMIN_EMAIL` if no account with that email exists. It never promotes or changes an existing account.
+In local/dev that is `superadmin@smartlb.local` / `AdminChangeMe123!`.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/admin/overview` | `totalCustomers`, `totalAdmins`, `totalWebsites`, `activeWebsites`, `servers{total,healthy,degraded,down,circuitOpen,unhealthy}`, `traffic{since,totalRequests,successfulResponses,failedResponses,retriedRequests}` (in-memory, since gateway start) |
+| `GET /api/admin/websites` | Every website of every tenant: `customerId`, `customerName`, `customerEmail`, `domainHost`, `routingStrategy`, `isActive`, `totalRequests` and `servers[]` with `status`, `aiScore`, `consecutiveFailures`, `routedRequests`, `metricsSource` and latest `metrics` |
+| `GET /api/admin/customers` | Every account with `role`, `websiteCount`, `serverCount`, `healthyServerCount` |
+
+A `CUSTOMER` token gets `403` on `/api/admin/**` (URL rule plus `@PreAuthorize`). `/api/websites/**` stays
+tenant-scoped for everyone, admins included: an admin's own `/api/websites` lists only websites the admin created.
+
+```bash
+ADMIN=$(curl -s -X POST localhost:8080/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"superadmin@smartlb.local","password":"AdminChangeMe123!"}' | jq -r .accessToken)
+curl -s localhost:8080/api/admin/overview -H "Authorization: Bearer $ADMIN" | jq
+```
+
 ### Gateway tests
 
 ```bash
@@ -705,7 +730,8 @@ All three suites are listed under [Tests (all components)](#tests-all-components
 ## Run the dashboard
 
 See **[frontend/README.md](frontend/README.md)**: `cd frontend && npm install && npm run dev`, then open
-<http://localhost:5173> and sign in as `admin@sample-clg.local`.
+<http://localhost:5173> and sign in as `admin@sample-clg.local`. Sign in as `superadmin@smartlb.local` instead to
+get the **Admin Console** link (`/admin`): platform KPIs and a searchable explorer of every tenant's servers.
 
 ## Run ml-engine
 
