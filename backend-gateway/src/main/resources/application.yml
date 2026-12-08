@@ -80,6 +80,11 @@ smartlb:
     retention-prune-interval-ms: 600000
     http-threads: 16
     cycle-threads: 4
+  proxy:
+    connect-timeout: ${PROXY_CONNECT_TIMEOUT:2s}  # connection failure -> passive failure + retry
+    read-timeout: ${PROXY_READ_TIMEOUT:30s}       # time until backend response headers
+    max-request-body: 10485760                    # 10 MiB, buffered so the retry can replay it
+    retry-statuses: 502,503,504
 
 logging:
   level:

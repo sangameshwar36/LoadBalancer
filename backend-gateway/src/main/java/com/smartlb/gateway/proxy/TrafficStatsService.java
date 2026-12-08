@@ -1,0 +1,93 @@
+package com.smartlb.gateway.proxy;
+
+import org.springframework.stereotype.Component;
+
+import java.time.Instant;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * In-memory, lock-free traffic counters per website and per backend, fed by the reverse proxy and read by
+ * {@code GET /api/websites/{id}/traffic}. Counters live for the lifetime of the gateway process ({@link
+ * WebsiteTraffic#since()}); they are cheap enough to update on every request without touching the database.
+ */
+@Component
+public class TrafficStatsService {
+
+    private final Map<UUID, WebsiteTraffic> websites = new ConcurrentHashMap<>();
+
+    public WebsiteTraffic website(UUID websiteId) {
+        return websites.computeIfAbsent(websiteId, k -> new WebsiteTraffic(Instant.now()));
+    }
+
+    /** Snapshot for reading; never creates counters. */
+    public WebsiteTraffic peek(UUID websiteId) {
+        return websites.get(websiteId);
+    }
+
+    public void forget(UUID websiteId) {
+        websites.remove(websiteId);
+    }
+
+    public static final class WebsiteTraffic {
+        private final Instant since;
+        /** Requests that matched this website's host. */
+        final LongAdder total = new LongAdder();
+        /** Final answer to the client below 500. */
+        final LongAdder successful = new LongAdder();
+        /** Final answer 5xx: backend error after retry, no backend available, or gateway 502/504. */
+        final LongAdder failed = new LongAdder();
+        /** Requests whose first attempt failed and were retried on another server. */
+        final LongAdder retried = new LongAdder();
+        final Map<UUID, ServerTraffic> servers = new ConcurrentHashMap<>();
+
+        WebsiteTraffic(Instant since) {
+            this.since = since;
+        }
+
+        public Instant since() {
+            return since;
+        }
+
+        public long total() {
+            return total.sum();
+        }
+
+        public long successful() {
+            return successful.sum();
+        }
+
+        public long failed() {
+            return failed.sum();
+        }
+
+        public long retried() {
+            return retried.sum();
+        }
+
+        public ServerTraffic server(UUID serverId) {
+            return servers.computeIfAbsent(serverId, k -> new ServerTraffic());
+        }
+
+        public ServerTraffic peekServer(UUID serverId) {
+            return servers.get(serverId);
+        }
+    }
+
+    public static final class ServerTraffic {
+        /** Forward attempts sent to this server (a retried request counts once on each server tried). */
+        final LongAdder routed = new LongAdder();
+        /** Attempts that failed: connection error, timeout or 502/503/504. */
+        final LongAdder failures = new LongAdder();
+
+        public long routed() {
+            return routed.sum();
+        }
+
+        public long failures() {
+            return failures.sum();
+        }
+    }
+}

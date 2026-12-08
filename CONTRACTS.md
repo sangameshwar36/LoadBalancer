@@ -1,12 +1,13 @@
 # SmartLB-AI — Locked Shared JSON Contracts
 
-**Status: LOCKED (v1.1).** Every component (backend servers, `backend-gateway`, `ml-engine`, dashboard) codes against
+**Status: LOCKED (v1.2).** Every component (backend servers, `backend-gateway`, `ml-engine`, dashboard) codes against
 these shapes. A breaking change requires a new version section here, not an in-place edit.
 
 | Version | Change |
 |---|---|
 | v1 | Initial contracts |
 | v1.1 | Additive: optional `servers[].history` in `POST /score`; gateway timeouts and the health state machine (§4) documented |
+| v1.2 | Additive: reverse proxy behaviour, `X-SmartLB-*` headers and passive failures (§5); `GET /api/websites/{id}/traffic` (§6) |
 
 General rules for all contracts:
 
@@ -205,4 +206,100 @@ Applied to each backend once per poll cycle; `failure-threshold` defaults to 3.
 | `CIRCUIT_OPEN` / `DOWN` | failure | unchanged | recovery probe each cycle, `aiScore = 0` |
 | `CIRCUIT_OPEN` / `DOWN` | 2xx | `HEALTHY` | `consecutiveFailures = 0`, smoothing restarts, `/metrics` polled the same cycle |
 
+The reverse proxy feeds the same machine with **passive failures** (§5): a failed forward counts exactly like a
+failed health check, so 3 in a row (checks and requests combined) open the circuit.
+
 `lastCheckedAt` is set on every probe. ml-engine never moves a server into or out of `DOWN`/`CIRCUIT_OPEN`.
+
+
+---
+
+## 5. Reverse proxy (end-user traffic)
+
+Every request to the gateway whose path is **not** `/api/**`, `/actuator/**` or `/h2-console/**`, with method
+`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD` or `OPTIONS`, is proxied. No JWT is needed or inspected; the
+client's own `Authorization` header is passed to the backend untouched.
+
+### Resolution
+
+1. `Host` header → lower-case, `:port` and trailing `.` removed (`Sample-CLG.local:8080` → `sample-clg.local`).
+2. Match an **active** `Website.domainHost`. None ⇒ `404` with the §3 error body,
+   `"message": "No active website registered for host: <host>"`.
+3. Candidates = servers with `status` `HEALTHY`/`DEGRADED` and `aiScore > 0` (if every routable server has
+   score 0, they share traffic evenly). No routable server ⇒ `503`, `"message": "No healthy backend servers available"`.
+
+### Selection
+
+| `routingStrategy` | First attempt | Retry target |
+|---|---|---|
+| `AI_WEIGHTED` | Weighted random, P(server) = `aiScore / Σ aiScore` | Highest `aiScore` among the other candidates |
+| `ROUND_ROBIN` | Per-website atomic cursor over candidates sorted by `serverName` | Next candidate in that order |
+
+Each routed request calls `MetricCollectionCoordinator.recordRoutedRequest(websiteId)` once (100 ⇒ extra poll cycle).
+
+### Forwarding
+
+* Upstream URL: `server.baseUrl + rawPath + ("?" + rawQuery)`; method, headers and body forwarded as received.
+  Hop-by-hop headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `TE`, `Upgrade`, `Proxy-*`, `Trailer`,
+  `Host`, `Content-Length`, `Expect`) are not copied. Redirects are returned to the client, not followed.
+* Added upstream: `X-Forwarded-For` (client IP appended to any existing value), `X-Forwarded-Host` (original
+  `Host`, with port), `X-Forwarded-Proto` (`http`/`https`).
+* Limits (`smartlb.proxy.*`): connect timeout `2s`, read timeout `30s` (until response headers), request body
+  up to `10 MiB` (buffered so a retry can replay it; larger ⇒ `413`). The response body is streamed.
+
+### Failure handling
+
+A **failed attempt** is a connection error, a timeout, or a backend answer `502`, `503` or `504`. It records a
+passive failure on that server (`consecutiveFailures + 1`, `DEGRADED`, `CIRCUIT_OPEN` + `aiScore = 0` at 3) and the
+request is **retried once** on the retry target above. The client gets the retry's response. If the retry also
+fails: its `502`/`503`/`504` response is passed through, or for an I/O failure the gateway answers `502`
+`"Backend server unavailable"` (`504` `"Backend server timed out"` for a timeout). Other statuses (including
+`500`) are returned as-is, without retry.
+
+### Response headers added for the client
+
+| Header | Value |
+|---|---|
+| `X-SmartLB-Website` | `Website.name` |
+| `X-SmartLB-Target-Server` | `serverName` of the server that produced the response (the retry target after a retry) |
+| `X-SmartLB-Server-Score` | that server's `aiScore` at routing time, rounded to 2 decimals, e.g. `85.95` |
+| `X-SmartLB-Retried` | `true`, only when the first attempt failed and the request was retried |
+
+Backend headers named `X-SmartLB-*` are dropped so they cannot spoof these.
+
+---
+
+## 6. `GET /api/websites/{websiteId}/traffic` (dashboard)
+
+JWT required, tenant-scoped (another customer's id ⇒ `404`). Like the rest of the management API, camelCase.
+Counters are in memory, per gateway process, since `since` (first request after start; `null` if none yet).
+
+```json
+{
+  "websiteId": "3f1c2a7e-7d0b-4a51-9b7e-0d6f1b2c3d4e",
+  "websiteName": "sample_clg",
+  "domainHost": "sample-clg.local",
+  "routingStrategy": "AI_WEIGHTED",
+  "since": "2026-12-08T10:15:30Z",
+  "totalRequests": 62,
+  "successfulResponses": 61,
+  "failedResponses": 1,
+  "retriedRequests": 2,
+  "totalRoutedAttempts": 64,
+  "servers": [
+    { "serverId": "11111111-1111-1111-1111-111111111111", "serverName": "Server-1", "status": "HEALTHY",
+      "aiScore": 85.95, "routedRequests": 40, "failedAttempts": 0, "percentage": 62.5 }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `totalRequests` | Requests whose `Host` matched this website (including `503` no-backend answers) |
+| `successfulResponses` / `failedResponses` | Final status sent to the client `< 500` / `>= 500` |
+| `retriedRequests` | Requests whose first attempt failed and were retried |
+| `totalRoutedAttempts` | Σ `servers[].routedRequests` (a retried request counts on both servers) |
+| `servers[]` | Every current server of the website, sorted by `serverName`, zeros included |
+| `servers[].routedRequests` | Forward attempts sent to the server |
+| `servers[].failedAttempts` | Of those, connection errors / timeouts / `502`–`504` |
+| `servers[].percentage` | `routedRequests / totalRoutedAttempts × 100`, 2 decimals (`0` when no traffic) |

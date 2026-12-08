@@ -28,11 +28,25 @@ public final class FakeHttpServer implements AutoCloseable {
         }
     }
 
+    static {
+        // Without TCP_NODELAY the JDK server's separate header/body writes hit Nagle + delayed ACK (~40 ms/request).
+        System.setProperty("sun.net.httpserver.nodelay", "true");
+    }
+
     private final HttpServer server;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Map<String, Function<String, Response>> routes = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> hits = new ConcurrentHashMap<>();
     private final Map<String, List<String>> bodies = new ConcurrentHashMap<>();
+    private final Map<String, Captured> lastRequests = new ConcurrentHashMap<>();
+
+    /** The last request received on a path: method, raw query and headers (names lower-cased). */
+    public record Captured(String method, String query, Map<String, List<String>> headers, String body) {
+        public String header(String name) {
+            List<String> v = headers.get(name.toLowerCase(java.util.Locale.ROOT));
+            return v == null || v.isEmpty() ? null : v.get(0);
+        }
+    }
 
     private FakeHttpServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -90,13 +104,30 @@ public final class FakeHttpServer implements AutoCloseable {
         return bodies.getOrDefault(path, List.of());
     }
 
+    public Captured lastRequest(String path) {
+        return lastRequests.get(path);
+    }
+
+    /** Total requests on every path except /health and /metrics (i.e. proxied page traffic). */
+    public int pageHits() {
+        return hits.entrySet().stream()
+                .filter(e -> !e.getKey().equals("/health") && !e.getKey().equals("/metrics"))
+                .mapToInt(e -> e.getValue().get()).sum();
+    }
+
     private void handle(HttpExchange ex) throws IOException {
         String path = ex.getRequestURI().getPath();
         String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         hits.computeIfAbsent(path, k -> new AtomicInteger()).incrementAndGet();
         bodies.computeIfAbsent(path, k -> new CopyOnWriteArrayList<>()).add(body);
+        Map<String, List<String>> headers = new java.util.HashMap<>();
+        ex.getRequestHeaders().forEach((k, v) -> headers.put(k.toLowerCase(java.util.Locale.ROOT), List.copyOf(v)));
+        lastRequests.put(path, new Captured(ex.getRequestMethod(), ex.getRequestURI().getRawQuery(), headers, body));
 
         Function<String, Response> route = routes.get(path);
+        if (route == null) {
+            route = routes.get("*"); // catch-all page handler
+        }
         Response r = route == null ? new Response(404, "{}", 0) : route.apply(body);
         if (r.delayMs() > 0) {
             try {
@@ -108,7 +139,12 @@ public final class FakeHttpServer implements AutoCloseable {
         byte[] out = r.body().getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().add("Content-Type", "application/json");
         try {
-            ex.sendResponseHeaders(r.status(), out.length);
+            ex.getResponseHeaders().add("X-Backend-Header", "kept");
+            boolean head = "HEAD".equals(ex.getRequestMethod());
+            ex.sendResponseHeaders(r.status(), head ? -1 : out.length);
+            if (head) {
+                return;
+            }
             try (OutputStream os = ex.getResponseBody()) {
                 os.write(out);
             }

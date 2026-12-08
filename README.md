@@ -6,9 +6,9 @@ server metrics.
 
 | Component | Stack | Port | Status |
 |---|---|---|---|
-| `backend-gateway/` | Java 17, Spring Boot 3.3, Spring Security + JWT, JPA (H2 file DB / PostgreSQL) | `8080` | Auth, website & server pool APIs, metric poller + health monitor |
+| `backend-gateway/` | Java 17, Spring Boot 3.3, Spring Security + JWT, JPA (H2 file DB / PostgreSQL) | `8080` | Auth, website & server pool APIs, metric poller + health monitor, Host-header reverse proxy with AI routing and failover |
 | `ml-engine/` | Python 3.11, FastAPI | `8000` | Multi-factor `/score` (overload/latency penalties, trend awareness, softmax weights) |
-| `demo-backend/` | Python 3 standard library | `9001`+ | Stand-in backend: `/health`, `/metrics`, `/simulate/*` |
+| `demo-backend/` | Python 3 standard library | `9001`+ | Stand-in college server: 5 pages, `/health`, `/metrics`, `/simulate/*` |
 | `frontend/` | Vite + React (later) | `5173` | Placeholder |
 
 Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
@@ -27,6 +27,7 @@ Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
 │       │   ├── website/              # WebsiteController, WebsiteService, dto/
 │       │   ├── server/               # BackendServerController, BackendServerService, dto/
 │       │   ├── monitoring/           # poller, coordinator, health state machine, EMA, endpoints
+│       │   ├── proxy/                # ReverseProxyFilter, ProxyRoutingService, ProxyForwarder, traffic stats
 │       │   │   └── scoring/          # MlScoringClient, LocalFallbackScorer
 │       │   ├── common/exception/     # ApiError, GlobalExceptionHandler, ApiException subclasses
 │       │   ├── common/util/          # HostNormalizer, UrlNormalizer
@@ -92,6 +93,8 @@ H2 console: <http://localhost:8080/h2-console>, JDBC URL
 | `ML_ENGINE_TIMEOUT` | `1500ms` | `POST /score` timeout before local fallback |
 | `POLLER_ENABLED` | `true` | Scheduled 5 s poll ticks and 24 h log pruning (`poll-now` always works) |
 | `POLLER_INTERVAL_MS` | `5000` | Fixed delay between scheduled poll ticks |
+| `PROXY_CONNECT_TIMEOUT` | `2s` | Backend connect timeout before failover |
+| `PROXY_READ_TIMEOUT` | `30s` | Time allowed until a backend's response headers before failover |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Dashboard origin(s) |
 | `H2_CONSOLE_ENABLED` | `true` | Disable outside local dev |
 
@@ -211,7 +214,7 @@ A **poll cycle** for one website:
 **Triggers** (`MetricCollectionCoordinator`), whichever comes first:
 
 * **time:** every active website every 5 s (`@Scheduled(fixedDelay)`);
-* **traffic:** every 100 requests routed to a website. The reverse proxy (Prompt 5) calls
+* **traffic:** every 100 requests routed to a website. The reverse proxy calls
   `recordRoutedRequest(websiteId)`, which is lock-free; the cycle runs on a poller thread.
 
 Every cycle resets the website's request counter. Cycles of one website never overlap, and traffic-triggered
@@ -281,6 +284,64 @@ Raw history for charts:
 curl -s "http://localhost:8080/api/websites/$WEBSITE_ID/metrics/history?limit=20" -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
 ```
 
+### Reverse proxy, AI traffic router and failover
+
+Any request that is not `/api/**`, `/actuator/**` or `/h2-console/**` is end-user traffic. The gateway matches its
+`Host` header (port stripped, lower-cased) to an active website and forwards it to one of that website's
+`HEALTHY`/`DEGRADED` servers:
+
+* **`AI_WEIGHTED`:** weighted random by `aiScore`. Scores 80 / 50 / 20 give about 53 % / 33 % / 13 % of the
+  traffic, so the best server gets the most without every request herding onto it.
+* **`ROUND_ROBIN`:** strict rotation in server-name order.
+* **Failover:** a connection error, timeout, or `502`/`503`/`504` from the chosen server counts as a passive
+  failure (3 in a row opens its circuit, same as failed health checks) and the request is retried once on the
+  next-best server. The browser just gets the `200`.
+* **Errors:** unknown host is a JSON `404`; a website with no routable server is a JSON `503`.
+* **Response headers:** `X-SmartLB-Website`, `X-SmartLB-Target-Server`, `X-SmartLB-Server-Score`, and
+  `X-SmartLB-Retried: true` after a failover. The backend receives `X-Forwarded-For`, `-Host` and `-Proto`.
+
+Traffic counters for the dashboard (tenant-scoped, in memory since gateway start):
+
+```bash
+curl -s "http://localhost:8080/api/websites/$WEBSITE_ID/traffic" -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
+```
+
+It returns `totalRequests`, `successfulResponses`, `failedResponses`, `retriedRequests` and, per server,
+`routedRequests`, `failedAttempts` and `percentage`. Full rules: CONTRACTS.md §5 and §6.
+
+### Browse `sample-clg.local` through SmartLB-AI
+
+1. Point `sample-clg.local` at your machine. On macOS or Linux, add this line to `/etc/hosts`:
+
+   ```bash
+   echo "127.0.0.1 sample-clg.local" | sudo tee -a /etc/hosts
+   ```
+
+   On Windows, add `127.0.0.1 sample-clg.local` to `C:\Windows\System32\drivers\etc\hosts` from an editor run
+   as Administrator. Check it with `ping -c 1 sample-clg.local` (it should answer from `127.0.0.1`).
+
+2. Start ml-engine (optional, the gateway scores locally without it), the three demo servers and the gateway as in
+   the live demo above, and register `sample_clg` with `domainHost` `sample-clg.local` and its three servers.
+
+3. Open <http://sample-clg.local:8080> and click through **Home, About, Departments, Admissions, Contact**. The
+   coloured bar at the top of each page says which server answered; refresh a few times to see it change. Your
+   browser's dev tools (Network tab, response headers) show `X-SmartLB-Target-Server` and `X-SmartLB-Server-Score`.
+
+4. Generate some traffic and look at the distribution:
+
+   ```bash
+   for i in $(seq 1 100); do curl -s -o /dev/null http://sample-clg.local:8080/departments; done
+   curl -s "http://localhost:8080/api/websites/$WEBSITE_ID/traffic" -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
+   ```
+
+5. Try failover: stop Server-3 (Ctrl+C in its terminal) and keep clicking. Every page still loads; the first
+   requests that hit Server-3 come back with `X-SmartLB-Retried: true`, and after 3 failures it is
+   `CIRCUIT_OPEN` and gets no traffic. Restart it and the next poll cycle (5 s) closes the circuit again.
+   `curl -s -X POST "http://127.0.0.1:9001/simulate/delay?ms=2000"` instead makes Server-1 slow, its score drops,
+   and it gets a much smaller share.
+
+To remove the entry later, delete the `sample-clg.local` line from `/etc/hosts`.
+
 ### Security rules
 
 | Path | Access |
@@ -289,7 +350,7 @@ curl -s "http://localhost:8080/api/websites/$WEBSITE_ID/metrics/history?limit=20
 | `/api/admin/**` | `ADMIN` role |
 | `/api/**` | any valid JWT |
 | `/actuator/**` (other) | `ADMIN` role |
-| everything else | public; reserved for the Host-header reverse proxy (Prompt 4) |
+| everything else | public; the Host-header reverse proxy (no JWT; runs before Spring Security) |
 
 Tokens are HS256, `sub` = customer UUID, plus `email`, `role`, `iss=smartlb-gateway`. Each request re-loads the
 customer, so a deleted account's token stops working at once.
