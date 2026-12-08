@@ -23,3 +23,7 @@ dist/
 
 # Local env
 .env
+
+# Local orchestration (scripts/start-local.sh)
+.pids/
+.logs/
