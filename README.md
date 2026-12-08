@@ -13,6 +13,89 @@ server metrics.
 
 Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
 
+## Quick Start
+
+You need **JDK 17+** (21 recommended), **Maven 3.9+**, **Python 3.11+** and **Node.js 20.19+ / 22.12+**.
+
+```bash
+scripts/start-local.sh --with-demo-backends
+```
+
+That one command checks the prerequisites (on macOS it switches to JDK 21 when `/usr/libexec/java_home -v 21`
+finds one), creates `ml-engine/.venv` and installs `frontend/node_modules` on first run, builds the gateway jar
+when its sources changed, and starts:
+
+| Service | URL | Ready when |
+|---|---|---|
+| ml-engine | <http://localhost:8000/docs> | `GET /health` is `200` |
+| backend-gateway | <http://localhost:8080> | `GET /actuator/health` is `200` |
+| dashboard | <http://localhost:5173> | the dev server answers |
+| Server-1..3 (only with `--with-demo-backends`) | `http://127.0.0.1:9001`..`9003` | `GET /health` is `200` |
+
+Leave out `--with-demo-backends` to use servers you already run on 9001-9003. PIDs are kept in `.pids/` and logs
+in `.logs/` (`tail -f .logs/backend-gateway.log`). The first run takes a few minutes (Maven and npm downloads);
+later runs start in about 20 s. If any service fails to come up, the script prints the end of its log and stops
+the rest.
+
+```bash
+scripts/stop-local.sh        # SIGTERM to everything in .pids/, SIGKILL after 15 s
+```
+
+To open the proxied site in a browser, map the demo host to your machine once:
+
+```bash
+echo "127.0.0.1 sample-clg.local" | sudo tee -a /etc/hosts
+```
+
+### Docker Compose
+
+```bash
+docker compose up --build -d                  # ml-engine :8000, gateway :8080, dashboard :5173
+docker compose --profile demo up --build -d   # ...plus Server-1..3 on :9001-9003
+docker compose --profile demo down            # add -v to drop the gateway's H2 volume
+```
+
+Inside Docker the gateway reaches backend servers through the host, so register them as
+`http://host.docker.internal:<port>` (`python3 scripts/demo_traffic.py --backend-host host.docker.internal`
+does that for the sample site). The dashboard image is static nginx with the gateway URL baked in at build time:
+build with `VITE_API_BASE_URL=https://gateway.example.com docker compose build frontend` for a cloud host, and set
+`JWT_SECRET` on the gateway (see `docker-compose.yml`).
+
+## Live Demo Walkthrough
+
+1. **Start everything:** `scripts/start-local.sh --with-demo-backends`.
+2. **Start traffic with chaos:**
+
+   ```bash
+   python3 scripts/demo_traffic.py --chaos
+   ```
+
+   On the first run it registers `admin@sample-clg.local` / `ChangeMe123!`, creates the `sample_clg` website
+   (`sample-clg.local`) and attaches Server-1..3. It then sends about 15 requests per second across `/`, `/about`,
+   `/departments`, `/admissions` and `/contact` with `Host: sample-clg.local` for 75 s, and every 5 s prints how
+   many landed on each server (`X-SmartLB-Target-Server`) and how many were failed over (`X-SmartLB-Retried`).
+3. **Open the dashboard:** <http://localhost:5173>, sign in as `admin@sample-clg.local` / `ChangeMe123!`, and
+   open **sample_clg**. The pool, traffic share and history charts refresh every 5 s.
+4. **Watch the chaos:** 15 s in, the script injects a 2 000 ms delay on Server-1
+   (`POST http://127.0.0.1:9001/simulate/delay?ms=2000`). Within one or two poll cycles Server-1's AI score falls and its share of traffic drops while Server-2 and Server-3 pick it up. At 40 s the script
+   resets Server-1, and over the next ~30 s (the demo server's metric window) its score and share climb back.
+   The final summary shows the share per phase, for example:
+
+   ```
+   phase        Server-1   Server-2   Server-3
+   normal          28.9%      39.1%      32.0%
+   chaos           19.2%      38.7%      42.1%
+   recovered        9.3%      47.6%      43.0%
+   ```
+
+5. **Try failover by hand:** while the script runs, stop one server
+   (`kill $(head -n 1 .pids/demo-server-3.pid)`). The next few requests that hit it come back with
+   `X-SmartLB-Retried: true` and still succeed; after 3 failures its circuit opens and it gets no traffic.
+
+Useful options: `--rps 20`, `--duration 45`, `--chaos-delay-ms 3000`, `--chaos-start 10 --chaos-length 20`,
+`--no-setup` (never create the account or website). Without `--chaos` it runs steady traffic for 30 s.
+`python3 scripts/demo_traffic.py --help` lists everything. Ctrl+C stops it and always resets Server-1.
+
 ## Layout
 
 ```
@@ -44,7 +127,9 @@ Shared wire formats are locked in **[CONTRACTS.md](CONTRACTS.md)**.
 │   ├── app/                          # main.py (FastAPI), schemas.py, scorer.py
 │   └── tests/
 ├── demo-backend/                     # server.py (fake college server), show_scores.py (table printer)
-└── frontend/                         # Vite dashboard (see frontend/README.md)
+├── frontend/                         # Vite dashboard (see frontend/README.md)
+├── scripts/                          # start-local.sh, stop-local.sh, demo_traffic.py
+└── docker-compose.yml                # containerized stack (each service has its own Dockerfile)
 ```
 
 ## Data model
