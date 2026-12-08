@@ -65,7 +65,21 @@ smartlb:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
   ml-engine:
     base-url: ${ML_ENGINE_URL:http://127.0.0.1:8000}
-    timeout: 500ms
+    timeout: ${ML_ENGINE_TIMEOUT:1500ms}
+  poller:
+    enabled: ${POLLER_ENABLED:true}        # scheduled ticks + pruning; manual poll-now always works
+    interval-ms: ${POLLER_INTERVAL_MS:5000} # time trigger
+    request-threshold: 100                  # traffic trigger (routed requests per website)
+    min-request-trigger-gap: 1s             # debounce for traffic-triggered cycles
+    health-timeout: 1500ms
+    metrics-timeout: 2000ms
+    failure-threshold: 3                    # consecutive health failures -> CIRCUIT_OPEN
+    ema-alpha: 0.7                          # weight of the newest sample
+    history-samples: 5                      # raw samples sent to ml-engine for trend detection
+    retention: 24h
+    retention-prune-interval-ms: 600000
+    http-threads: 16
+    cycle-threads: 4
 
 logging:
   level:

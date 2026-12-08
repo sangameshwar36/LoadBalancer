@@ -18,10 +18,19 @@ public interface BackendServerRepository extends JpaRepository<BackendServer, UU
     List<BackendServer> findAllByWebsiteIdAndStatusIn(UUID websiteId, Collection<ServerStatus> statuses);
 
     /** Tenant-scoped lookup through the owning website. */
-    Optional<BackendServer> findByIdAndWebsiteCustomerId(UUID id, UUID customerId);
+    Optional<BackendServer> findByIdAndWebsiteIdAndWebsiteCustomerId(UUID id, UUID websiteId, UUID customerId);
+
+    long countByWebsiteId(UUID websiteId);
+
+    boolean existsByWebsiteIdAndBaseUrl(UUID websiteId, String baseUrl);
+
+    boolean existsByWebsiteIdAndBaseUrlAndIdNot(UUID websiteId, String baseUrl, UUID id);
 
     /** Every backend of every active website: the metric poller's work list. */
     @EntityGraph(attributePaths = "website")
     @Query("select b from BackendServer b where b.website.isActive = true")
     List<BackendServer> findAllOfActiveWebsites();
+
+    @Query("select b.id from BackendServer b where b.website.isActive = true")
+    List<UUID> findIdsOfActiveWebsites();
 }

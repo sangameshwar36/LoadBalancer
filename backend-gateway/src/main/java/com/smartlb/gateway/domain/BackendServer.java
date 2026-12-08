@@ -1,6 +1,5 @@
 package com.smartlb.gateway.domain;
 
-import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -13,8 +12,8 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
-import jakarta.persistence.OneToMany;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
@@ -23,22 +22,27 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Getter;
+import org.hibernate.annotations.DynamicUpdate;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.UUID;
 
 /**
  * One upstream server in a website's pool. Status/score fields are maintained by the metric poller and ml-engine.
+ * <p>
+ * Metric logs are deliberately not mapped as a collection here (unbounded time series); they are removed in bulk by
+ * {@code ServerMetricLogRepository} before a server or website is deleted.
  */
 @Getter
 @Setter
 @NoArgsConstructor
 @Entity
+@DynamicUpdate // poller and API write different columns; never overwrite the other's changes
 @Table(name = "backend_servers",
+        uniqueConstraints = @UniqueConstraint(name = "uk_backend_servers_website_base_url",
+                columnNames = {"website_id", "base_url"}),
         indexes = @Index(name = "idx_backend_servers_website_id", columnList = "website_id"))
 public class BackendServer extends AuditableEntity {
 
@@ -96,12 +100,17 @@ public class BackendServer extends AuditableEntity {
     @Column(name = "last_checked_at")
     private Instant lastCheckedAt;
 
-    @OneToMany(mappedBy = "backendServer", cascade = CascadeType.REMOVE)
-    private List<ServerMetricLog> metricLogs = new ArrayList<>();
-
     public BackendServer(String serverName, String baseUrl) {
         this.serverName = serverName;
         this.baseUrl = baseUrl;
+    }
+
+    /** Puts the server back to its initial state, e.g. after its base URL was changed. */
+    public void resetRuntimeState() {
+        this.status = ServerStatus.HEALTHY;
+        this.aiScore = DEFAULT_AI_SCORE;
+        this.consecutiveFailures = 0;
+        this.lastCheckedAt = null;
     }
 
     /** Sets the score, clamped into [0, 100]. */

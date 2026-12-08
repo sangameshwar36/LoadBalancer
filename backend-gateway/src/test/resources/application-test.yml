@@ -4,3 +4,8 @@ spring:
   jpa:
     hibernate:
       ddl-auto: create-drop
+
+smartlb:
+  poller:
+    enabled: false              # tests drive cycles explicitly
+    min-request-trigger-gap: 0s
