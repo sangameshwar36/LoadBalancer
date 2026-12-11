@@ -224,7 +224,10 @@ and parks the rest as **standby** capacity. There is no "scale up at 85 % CPU" r
 * **Saturation matrix.** Each active server is a row of five pressures in [0, 1]: CPU, memory (cubed, so it only
   bites near full), latency as queueing utilization `1 - baseline/latency` (an M/M/1 queue at 2× its unloaded
   latency is 50 % utilized), in-flight requests `n/(n+8)`, and errors. A weighted power mean plus a
-  latency-acceleration term gives the **Effective Saturation Index** `L_i`; the pool's saturation is their mean.
+  latency-acceleration term gives the **Effective Saturation Index** `L_i`, never below the server's direct queueing
+  pressure `max(latency, in-flight)` so a lightweight container at 2× latency counts as 50 % saturated even with idle
+  CPU/RAM (inflation under 25 ms of absolute delay is jitter). The pool's saturation is their mean. In-flight is the
+  larger of what the backend reports and what the gateway has outstanding on it.
 * **Latency knee.** Response time grows as `1/(1-L)`: the *linear regime* ends at 1.25× (`L = 0.2`) and the *knee*
   starts at 2× (`L = 0.5`). The measured latency elasticity `d ln latency / d ln (rps per server)` flags the knee
   directly (≥ 1: latency grows faster than load), even when CPU is moderate.
@@ -232,14 +235,18 @@ and parks the rest as **standby** capacity. There is no "scale up at 85 % CPU" r
   saturation forecasts the next 60 s; the matrix is re-evaluated at the forecast load (Little's law for in-flight).
 * **Decisions** (each pass, after every poll cycle): wake paused servers for a scheduled event in its pre-warm window
   (`PREDICTIVE_SCHEDULED_EVENT`), for a forecast or current knee (`PREDICTIVE_SURGE`, `SATURATION_KNEE_SCALE_UP`);
+  wake one paused server when an active server is `DEGRADED` (`DEGRADED_SERVER_SCALE_UP`) or, under load, one server
+  is at its knee or failing ≥ 5 % of requests (`SERVER_STRESS_SCALE_UP`), even if the pool average is below the knee;
   pause the lowest-scored server when spreading the load over N−1 keeps latency linear and the index under the
-  1.6× sizing target (`EXCESS_CAPACITY_SCALE_DOWN`); otherwise `HOLD`.
+  1.6× sizing target and no server is struggling (`EXCESS_CAPACITY_SCALE_DOWN`); otherwise `HOLD`.
 
 The gateway applies decisions gracefully ([CONTRACTS.md §8](CONTRACTS.md)): scale-down is `HEALTHY → DRAINING` (no new
 requests; waits for in-flight ones, at most 3 s) `→ PAUSED` plus a best-effort `POST /lifecycle/pause` to the backend;
 scale-up is `POST /lifecycle/resume`, a health check, then `HEALTHY`. Paused servers get no traffic and no probes.
-Scale-downs wait `cooldownSeconds` (default 25) after any scaling action; scale-ups never do. If ml-engine is down
-the gateway only enforces the min/max bounds and event floors, and never scales on load.
+Scale-downs wait `cooldownSeconds` (default 25) after any scaling action; so do the one-server-at-a-time
+struggling-server scale-ups, while knee, surge, event and policy scale-ups never do. The gateway also wakes a paused
+server itself when an active one is `DEGRADED` and the decision was `HOLD`, so this works even if ml-engine is down;
+otherwise, without ml-engine, it only enforces the min/max bounds and event floors and never scales on load.
 
 In the dashboard's **AI Autoscaling & Seasonal Events** card: turn it on, set min/max/cooldown, watch current and
 predicted saturation and the RPS forecast, schedule surge windows (a "Seasonal Sale" with pre-warm minutes and a

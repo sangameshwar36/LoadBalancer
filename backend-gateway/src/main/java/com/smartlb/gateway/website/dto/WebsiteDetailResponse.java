@@ -21,6 +21,10 @@ public record WebsiteDetailResponse(
         int minActiveServers,
         int maxActiveServers,
         int cooldownSeconds,
+        Integer requestsPerSecond,
+        Integer burstCapacity,
+        Integer perClientRequestsPerSecond,
+        Integer perClientBurstCapacity,
         long serverCount,
         long healthyServerCount,
         List<BackendServerResponse> servers,
@@ -31,6 +35,7 @@ public record WebsiteDetailResponse(
         long healthy = servers.stream().filter(s -> s.status() == ServerStatus.HEALTHY).count();
         return new WebsiteDetailResponse(w.getId(), w.getName(), w.getDomainHost(), w.getRoutingStrategy(),
                 w.getIsActive(), w.isAutoscalingEnabled(), w.getMinActiveServers(), w.getMaxActiveServers(),
-                w.getCooldownSeconds(), servers.size(), healthy, servers, w.getCreatedAt(), w.getUpdatedAt());
+                w.getCooldownSeconds(), w.getRequestsPerSecond(), w.getBurstCapacity(),
+                w.getPerClientRequestsPerSecond(), w.getPerClientBurstCapacity(), servers.size(), healthy, servers, w.getCreatedAt(), w.getUpdatedAt());
     }
 }

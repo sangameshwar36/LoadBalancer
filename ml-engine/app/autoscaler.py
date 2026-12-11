@@ -16,7 +16,12 @@ No single-metric "scale up at 85 % CPU" rules. Every decision comes from one con
 
 2. **Effective Saturation Index** ``L_i`` = weighted power mean (p = 2) of the row, so one saturated column drags
    the index up more than an average would, plus a latency-acceleration term (inflation growing versus the
-   server's previous samples, weighted by how inflated it already is). Pool saturation is the mean of ``L_i``.
+   server's previous samples, weighted by how inflated it already is). The index never sits below the server's
+   direct *queueing pressure* ``max(latency, concurrency)``: those two columns measure saturation themselves, so a
+   lightweight container whose CPU/RAM stay low but whose latency has doubled (``rho = 0.5``) or which has 8+
+   requests in flight is at the knee, not diluted to "30 % saturated" by its idle resource columns. Latency
+   inflation under ``MIN_SERVICE_MS`` of absolute delay is treated as noise (a 3 ms service jittering to 6 ms is
+   not a 2x queue). Pool saturation is the mean of ``L_i``; ``peak`` is the worst ``L_i`` (pool tail).
 
 3. **Latency knee** from queueing theory instead of resource percentages: response time grows as
    ``1 / (1 - L)``. The *comfort* regime is inflation <= 1.25x (``L <= 0.2``, still linear); the *knee* is
@@ -28,8 +33,9 @@ No single-metric "scale up at 85 % CPU" rules. Every decision comes from one con
    lookahead. Predicted saturation is the larger of the saturation forecast and the matrix re-evaluated at the
    forecast load (``project``: load-proportional columns scaled, latency re-derived through the queueing model).
 
-Decisions, in priority order: policy bounds, scheduled-event pre-warm, knee / predictive surge scale-up,
-counterfactual scale-down, else HOLD. The counterfactual re-evaluates the matrix with the load of N servers spread
+Decisions, in priority order: policy bounds, scheduled-event pre-warm, knee / predictive surge scale-up, struggling
+server scale-up (a DEGRADED active server, or under load one server at the knee or erroring), counterfactual
+scale-down (never while a server is struggling), else HOLD. The counterfactual re-evaluates the matrix with the load of N servers spread
 over N - 1: the latency part (latency, concurrency, errors) must stay in the comfort regime and the whole index below
 the sizing target (inflation 1.6x, ``L = 0.375``), so a server with a high *idle* CPU floor can still be released while
 one that is genuinely busy cannot. Scale-down also needs ~30 s of demand history and a flat or falling trend.
@@ -57,6 +63,9 @@ QUEUEING_COLUMNS = (2, 3, 4)    # latency, concurrency, errors
 CONCURRENCY_HALF = 8.0          # in-flight requests at which the concurrency pressure is 0.5
 ACCEL_GAIN = 0.15               # weight of latency acceleration in L_i
 MAX_RHO = 0.99                  # queueing utilization cap (latency -> infinity at 1)
+MIN_SERVICE_MS = 25.0           # latency baselines below this are jitter-prone: inflation is measured against it
+ERROR_SPIKE = 0.05              # error rate on one active server that counts as struggling under load
+MIN_STRESS_RPS = 0.5            # "under load": below this request rate a hot/erroring server is not a capacity issue
 
 
 def _inflation_to_saturation(inflation: float) -> float:
@@ -138,10 +147,14 @@ class Row:
         conc = self.active / (self.active + CONCURRENCY_HALF)
         return self.cpu, self.memory, self.rho, conc, self.errors
 
+    def pressure(self) -> float:
+        """Direct queueing evidence: latency-implied utilization or in-flight pile-up, whichever is worse."""
+        return max(self.rho, self.features()[3])
+
     def saturation(self) -> float:
         f = self.features()
         pm = (sum(w * (x ** POWER) for w, x in zip(WEIGHTS, f)) / sum(WEIGHTS)) ** (1.0 / POWER)
-        return _clamp(pm + ACCEL_GAIN * self.accel * self.rho)
+        return _clamp(max(pm + ACCEL_GAIN * self.accel * self.rho, self.pressure()))
 
     def queueing_saturation(self) -> float:
         """The latency-regime part of the index (latency, concurrency, errors): what decides whether response
@@ -149,7 +162,7 @@ class Row:
         f = self.features()
         cols = [(WEIGHTS[i], f[i]) for i in QUEUEING_COLUMNS]
         pm = (sum(w * (x ** POWER) for w, x in cols) / sum(w for w, _ in cols)) ** (1.0 / POWER)
-        return _clamp(pm + ACCEL_GAIN * self.accel * self.rho)
+        return _clamp(max(pm + ACCEL_GAIN * self.accel * self.rho, self.pressure()))
 
     def scaled(self, load_factor: float) -> "Row":
         """The same server carrying ``load_factor`` x its current load (counterfactual / forecast)."""
@@ -171,7 +184,7 @@ def _latency_baseline(server: ScaleServer, samples: list[Metrics]) -> Optional[f
 def _rho(latency: Optional[float], baseline: Optional[float]) -> float:
     if latency is None or baseline is None or latency <= 0:
         return 0.0
-    return min(MAX_RHO, max(0.0, 1.0 - baseline / latency))
+    return min(MAX_RHO, max(0.0, 1.0 - max(baseline, MIN_SERVICE_MS) / latency))
 
 
 def build_row(m: Metrics, baseline: Optional[float], previous: Sequence[Metrics] = ()) -> Row:
@@ -237,6 +250,9 @@ class Analysis:
     concurrency_pressure: float
     steps: float
     confidence: float
+    peak: float = 0.0                                   # worst active server's saturation (pool tail)
+    peak_error_rate: float = 0.0                        # worst active server's error rate
+    degraded: list[ScaleServer] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -318,12 +334,16 @@ def analyse(req: PredictScaleRequest) -> Analysis:
     fit = 1.0 / (1.0 + rps_fit.mape) if rps_fit and rps_fit.mape is not None else 0.7
     confidence = round(_clamp(0.4 + 0.55 * data * fit), 2)
 
+    peak = max((r.saturation() for r in row_list), default=0.0)
+    peak_err = max((s.metrics.error_rate or 0.0 for s in active if s.metrics is not None), default=0.0)
+    degraded = [s for s in active if s.status == ServerStatus.DEGRADED]
+
     return Analysis(now=now, active=active, paused=paused, draining=draining, rows=rows, per_server=per_server,
                     current=current_sat, predicted=predicted, holt_saturation=holt_sat, rps_fit=rps_fit,
                     current_rps=current_rps, predicted_rps=predicted_rps, rps_ratio=rps_ratio,
                     rps_rising=rps_rising, rps_falling_or_flat=rps_falling_or_flat,
                     saturation_rising=saturation_rising, elasticity=elasticity, concurrency_pressure=conc,
-                    steps=steps, confidence=confidence)
+                    steps=steps, confidence=confidence, peak=peak, peak_error_rate=peak_err, degraded=degraded)
 
 
 def _elasticity(rps: list[float], servers: list[ScaleServer], since: Optional[datetime],
@@ -442,11 +462,21 @@ def decide(req: PredictScaleRequest) -> PredictScaleResponse:
                        f"Pool is in or near its latency knee ({detail}) but no paused server can be woken "
                        f"({n} active, max {hi}, {len(a.paused)} paused).", desired)
 
+    # 2b. Struggling servers: wake one paused server per step even though the pool average is below the knee. A
+    #     DEGRADED server always counts; a hot (tail at the knee) or erroring server counts while traffic flows.
+    struggle = _struggle(a)
+    if struggle and headroom_up:
+        reason = "DEGRADED_SERVER_SCALE_UP" if a.degraded else "SERVER_STRESS_SCALE_UP"
+        return respond(ScaleAction.SCALE_UP, a.paused[:1], reason,
+                       f"{struggle} while pool saturation is {a.current:.0%}; waking {a.paused[0].server_name} "
+                       f"({n} active, max {hi}).", n + 1)
+
     # 3. Counterfactual scale-down: re-evaluate the matrix with the load of n servers spread over n - 1.
     #    Latency must stay in the linear regime (queueing part <= comfort) and the whole index, resources
     #    included, below the sizing target, so the pool lands inside the hysteresis band, not at its edge.
     enough_data = len(req.rps_history) >= MIN_RPS_SAMPLES_FOR_SCALE_DOWN
-    if n > floor and a.draining == 0 and rows and enough_data and a.rps_falling_or_flat and not a.saturation_rising:
+    if (n > floor and a.draining == 0 and rows and enough_data and a.rps_falling_or_flat and not a.saturation_rising
+            and not struggle):
         k = max(1.0, a.rps_ratio) * n / (n - 1)
         queueing = pool_queueing(rows, k)
         overall = max(pool_saturation(rows, k), (a.holt_saturation or 0.0) * n / (n - 1))
@@ -467,6 +497,20 @@ def decide(req: PredictScaleRequest) -> PredictScaleResponse:
         why += f"; at the floor of {floor} server(s)" + (f" for '{event.event_name}'" if event else "")
     return respond(ScaleAction.HOLD, [], "STABLE",
                    f"Pool is between its linear regime and the knee ({why}).", n)
+
+
+def _struggle(a: Analysis) -> Optional[str]:
+    """Why an active server is struggling, or ``None``."""
+    if a.degraded:
+        names = ", ".join(s.server_name for s in a.degraded)
+        return f"{names} {'is' if len(a.degraded) == 1 else 'are'} DEGRADED"
+    if a.current_rps < MIN_STRESS_RPS:
+        return None
+    if a.peak >= KNEE_SATURATION:
+        return f"a server is at its latency knee (peak saturation {a.peak:.0%})"
+    if a.peak_error_rate >= ERROR_SPIKE:
+        return f"a server is failing {a.peak_error_rate:.0%} of requests"
+    return None
 
 
 def _knee_detail(a: Analysis) -> str:

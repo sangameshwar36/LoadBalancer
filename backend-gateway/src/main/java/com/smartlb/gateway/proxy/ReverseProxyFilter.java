@@ -5,6 +5,8 @@ import com.smartlb.gateway.common.exception.ApiError;
 import com.smartlb.gateway.monitoring.MetricCollectionCoordinator;
 import com.smartlb.gateway.proxy.ProxyForwarder.Attempt;
 import com.smartlb.gateway.proxy.ProxyForwarder.ForwardRequest;
+import com.smartlb.gateway.ratelimit.ClientIpResolver;
+import com.smartlb.gateway.ratelimit.RateLimiterService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -31,10 +33,12 @@ import java.util.Set;
  * {@code /actuator/**}, {@code /h2-console/**}) is end-user traffic for a customer website:
  * <ol>
  *   <li>resolve the active website from the {@code Host} header (port stripped, lower-cased), else JSON 404;</li>
+ *   <li>apply the website's rate limits (per client IP, then website-wide), else JSON 429 with {@code Retry-After}
+ *       and {@code X-RateLimit-*}; refused requests are never read, forwarded or retried;</li>
  *   <li>pick a backend with the website's strategy ({@link ProxyRoutingService}), else JSON 503;</li>
  *   <li>forward method, path, query, headers and body, adding {@code X-Forwarded-*};</li>
  *   <li>on a connection error, timeout or 502/503/504: mark a passive failure on that backend and retry once on
- *       the next-best backend before answering;</li>
+ *       the next-best backend before answering (a backend's 429 is never retried: see {@link ProxyProperties});</li>
  *   <li>stream the backend's response back with {@code X-SmartLB-*} observability headers.</li>
  * </ol>
  * Implemented as a servlet filter registered ahead of Spring Security and Spring MVC
@@ -48,6 +52,12 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
     public static final String HDR_TARGET = "X-SmartLB-Target-Server";
     public static final String HDR_SCORE = "X-SmartLB-Server-Score";
     public static final String HDR_RETRIED = "X-SmartLB-Retried";
+    public static final String HDR_RL_LIMIT = "X-RateLimit-Limit";
+    public static final String HDR_RL_REMAINING = "X-RateLimit-Remaining";
+    /** Seconds until the bucket is full again (delta seconds, not an epoch time). */
+    public static final String HDR_RL_RESET = "X-RateLimit-Reset";
+    public static final String HDR_RL_SCOPE = "X-SmartLB-RateLimit-Scope";
+    private static final String RATE_LIMIT_ATTR = ReverseProxyFilter.class.getName() + ".rateLimit";
 
     static final List<String> MANAGEMENT_PREFIXES = List.of("/api", "/actuator", "/h2-console");
     static final Set<String> PROXIED_METHODS = Set.of("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
@@ -58,9 +68,14 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
     private final MetricCollectionCoordinator coordinator;
     private final ProxyProperties props;
     private final ObjectMapper json;
+    private final RateLimiterService rateLimiter;
+    private final ClientIpResolver clientIp;
 
     public ReverseProxyFilter(ProxyRoutingService routing, ProxyForwarder forwarder, TrafficStatsService traffic,
-                              MetricCollectionCoordinator coordinator, ProxyProperties props, ObjectMapper json) {
+                              MetricCollectionCoordinator coordinator, ProxyProperties props, ObjectMapper json,
+                              RateLimiterService rateLimiter, ClientIpResolver clientIp) {
+        this.rateLimiter = rateLimiter;
+        this.clientIp = clientIp;
         this.routing = routing;
         this.forwarder = forwarder;
         this.traffic = traffic;
@@ -96,6 +111,28 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
 
         TrafficStatsService.WebsiteTraffic stats = traffic.website(route.websiteId());
         stats.total.increment();
+
+        if (!route.rateLimit().isEmpty()) {
+            String client = clientIp.clientKey(request.getRemoteAddr(),
+                    Collections.list(request.getHeaders("X-Forwarded-For")));
+            RateLimiterService.Decision decision = rateLimiter.tryAcquire(route.websiteId(), route.rateLimit(), client);
+            if (decision != null) {
+                request.setAttribute(RATE_LIMIT_ATTR, decision);
+                if (!decision.allowed()) {
+                    stats.rejectedRateLimited.increment();
+                    log.debug("Rate limited {} {} for {} ({} limit, client {})", request.getMethod(),
+                            request.getRequestURI(), route.websiteName(), decision.scope(), client);
+                    response.setHeader("Retry-After", Long.toString(decision.retryAfterSeconds()));
+                    writeError(request, response, HttpStatus.TOO_MANY_REQUESTS,
+                            decision.scope() == RateLimiterService.Scope.CLIENT
+                                    ? "Too many requests from this client: retry after "
+                                    + decision.retryAfterSeconds() + "s"
+                                    : "Too many requests to this website: retry after "
+                                    + decision.retryAfterSeconds() + "s", route);
+                    return;
+                }
+            }
+        }
 
         if (route.candidates().isEmpty()) {
             stats.failed.increment();
@@ -183,6 +220,7 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
             upstream.headers().firstValueAsLong("content-length").ifPresent(response::setContentLengthLong);
         }
         setObservabilityHeaders(response, route, attempt.target(), retried);
+        setRateLimitHeaders(request, response); // replaces any X-RateLimit-* the backend sent
 
         try (InputStream in = upstream.body()) {
             if ("HEAD".equals(request.getMethod())) {
@@ -205,6 +243,15 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
         response.setHeader(HDR_SCORE, formatScore(target.aiScore()));
         if (retried) {
             response.setHeader(HDR_RETRIED, "true");
+        }
+    }
+
+    private static void setRateLimitHeaders(HttpServletRequest request, HttpServletResponse response) {
+        if (request.getAttribute(RATE_LIMIT_ATTR) instanceof RateLimiterService.Decision d) {
+            response.setHeader(HDR_RL_LIMIT, Long.toString(d.limit()));
+            response.setHeader(HDR_RL_REMAINING, Long.toString(d.remaining()));
+            response.setHeader(HDR_RL_RESET, Long.toString(d.resetSeconds()));
+            response.setHeader(HDR_RL_SCOPE, d.scope() == RateLimiterService.Scope.CLIENT ? "client" : "website");
         }
     }
 
@@ -260,6 +307,7 @@ public class ReverseProxyFilter extends OncePerRequestFilter {
         if (route != null && response.getHeader(HDR_WEBSITE) == null) {
             response.setHeader(HDR_WEBSITE, route.websiteName());
         }
+        setRateLimitHeaders(request, response);
         response.setStatus(status.value());
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         response.setCharacterEncoding("UTF-8");

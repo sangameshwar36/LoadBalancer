@@ -16,6 +16,7 @@ public record BackendServerResponse(
         String baseUrl,
         String healthEndpoint,
         String metricsEndpoint,
+        String containerName,
         ServerStatus status,
         double aiScore,
         int consecutiveFailures,
@@ -26,7 +27,7 @@ public record BackendServerResponse(
     /** {@code websiteId} is passed in so the lazy website proxy is never initialized. */
     public static BackendServerResponse from(BackendServer b, UUID websiteId) {
         return new BackendServerResponse(b.getId(), websiteId, b.getServerName(), b.getBaseUrl(),
-                b.getHealthEndpoint(), b.getMetricsEndpoint(), b.getStatus(), b.getAiScore(),
+                b.getHealthEndpoint(), b.getMetricsEndpoint(), b.getContainerName(), b.getStatus(), b.getAiScore(),
                 b.getConsecutiveFailures(), b.getLastCheckedAt(), b.getCreatedAt(), b.getUpdatedAt());
     }
 }

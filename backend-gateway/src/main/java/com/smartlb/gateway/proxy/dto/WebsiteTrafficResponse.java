@@ -11,6 +11,8 @@ import java.util.UUID;
 /**
  * Traffic counters of one website since {@code since} (gateway start or first request), for dashboard charts.
  * {@code percentage} is the server's share of all forward attempts on the website's current servers.
+ * {@code totalRequests = acceptedRequests + rejectedRateLimited}; {@code successfulResponses} and
+ * {@code failedResponses} split the accepted ones.
  */
 @JsonInclude(JsonInclude.Include.ALWAYS)
 public record WebsiteTrafficResponse(
@@ -20,9 +22,11 @@ public record WebsiteTrafficResponse(
         RoutingStrategy routingStrategy,
         Instant since,
         long totalRequests,
+        long acceptedRequests,
         long successfulResponses,
         long failedResponses,
         long retriedRequests,
+        long rejectedRateLimited,
         long totalRoutedAttempts,
         List<ServerTraffic> servers) {
 

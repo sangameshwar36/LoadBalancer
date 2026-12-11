@@ -34,6 +34,7 @@ import static org.assertj.core.api.Assertions.within;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -57,6 +58,8 @@ class ReverseProxyIntegrationTest {
         r.add("smartlb.poller.request-threshold", () -> 1_000_000);
         r.add("smartlb.proxy.read-timeout", () -> "1s");
         r.add("smartlb.proxy.max-request-body", () -> 4096);
+        // 429 listed on purpose: ProxyProperties must drop it, so a backend's 429 is still never retried.
+        r.add("smartlb.proxy.retry-statuses", () -> "429,502,503,504");
     }
 
     @Autowired MockMvc mvc;
@@ -453,6 +456,127 @@ class ReverseProxyIntegrationTest {
                 .andExpect(jsonPath("$.servers.length()").value(0));
         call(other, get("/api/websites/{id}/traffic", site)).andExpect(status().isNotFound());
         mvc.perform(get("/api/websites/{id}/traffic", site)).andExpect(status().isUnauthorized());
+    }
+
+    // ------------------------------------------------------------------ rate limiting
+
+    @Test
+    void perClientLimitAnswers429WithRateLimitHeadersAndIgnoresSpoofedForwardedFor() throws Exception {
+        String token = register();
+        String host = randomHost();
+        String site = createWebsite(token, host, "AI_WEIGHTED");
+        FakeHttpServer backend = page("Server-1");
+        addServer(token, site, "Server-1", backend.url());
+        call(token, put("/api/websites/{id}", site), "{\"perClientRequestsPerSecond\":1,\"perClientBurstCapacity\":3}")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.perClientRequestsPerSecond").value(1))
+                .andExpect(jsonPath("$.perClientBurstCapacity").value(3));
+
+        for (int remaining = 2; remaining >= 0; remaining--) {
+            mvc.perform(get("/").header("Host", host).with(from("203.0.113.7")))
+                    .andExpect(status().isOk())
+                    .andExpect(header().string("X-RateLimit-Limit", "3"))
+                    .andExpect(header().string("X-RateLimit-Remaining", String.valueOf(remaining)))
+                    .andExpect(header().exists("X-RateLimit-Reset"))
+                    .andExpect(header().string(ReverseProxyFilter.HDR_RL_SCOPE, "client"));
+        }
+        MvcResult limited = mvc.perform(get("/").header("Host", host).with(from("203.0.113.7")))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("X-RateLimit-Limit", "3"))
+                .andExpect(header().string("X-RateLimit-Remaining", "0"))
+                .andExpect(jsonPath("$.status").value(429))
+                .andReturn();
+        long retryAfter = Long.parseLong(limited.getResponse().getHeader("Retry-After"));
+        assertThat(retryAfter).isBetween(1L, 2L);
+        assertThat(Long.parseLong(limited.getResponse().getHeader("X-RateLimit-Reset"))).isBetween(1L, 4L);
+
+        // A forged X-Forwarded-For does not buy a fresh bucket: no trusted proxies, so the TCP peer is the client.
+        mvc.perform(get("/").header("Host", host).header("X-Forwarded-For", "198.51.100.1")
+                        .with(from("203.0.113.7")))
+                .andExpect(status().isTooManyRequests());
+        // Another client has its own bucket.
+        mvc.perform(get("/").header("Host", host).with(from("203.0.113.8"))).andExpect(status().isOk());
+
+        assertThat(backend.pageHits()).isEqualTo(4); // refused requests never reached the backend
+        call(token, get("/api/websites/{id}/traffic", site))
+                .andExpect(jsonPath("$.totalRequests").value(6))
+                .andExpect(jsonPath("$.acceptedRequests").value(4))
+                .andExpect(jsonPath("$.rejectedRateLimited").value(2))
+                .andExpect(jsonPath("$.successfulResponses").value(4))
+                .andExpect(jsonPath("$.failedResponses").value(0))
+                .andExpect(jsonPath("$.retriedRequests").value(0));
+        assertThat(coordinator.pendingRequestCount(UUID.fromString(site))).isEqualTo(4);
+    }
+
+    @Test
+    void websiteWideLimitIsSharedByAllClientsAndCanBeRemoved() throws Exception {
+        String token = register();
+        String host = randomHost();
+        String site = createWebsite(token, host, "AI_WEIGHTED");
+        addServer(token, site, "Server-1", page("Server-1").url());
+        call(token, put("/api/websites/{id}", site), "{\"requestsPerSecond\":1,\"burstCapacity\":2}")
+                .andExpect(status().isOk());
+
+        mvc.perform(get("/").header("Host", host).with(from("203.0.113.1"))).andExpect(status().isOk());
+        mvc.perform(get("/").header("Host", host).with(from("203.0.113.2"))).andExpect(status().isOk())
+                .andExpect(header().string(ReverseProxyFilter.HDR_RL_SCOPE, "website"));
+        mvc.perform(get("/").header("Host", host).with(from("203.0.113.3")))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string(ReverseProxyFilter.HDR_RL_SCOPE, "website"))
+                .andExpect(header().exists("Retry-After"));
+
+        call(token, put("/api/websites/{id}", site), "{\"requestsPerSecond\":0}")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.requestsPerSecond").doesNotExist());
+        mvc.perform(get("/").header("Host", host).with(from("203.0.113.3")))
+                .andExpect(status().isOk())
+                .andExpect(header().doesNotExist("X-RateLimit-Limit"));
+    }
+
+    @Test
+    void rateLimitSettingsAreValidated() throws Exception {
+        String token = register();
+        String site = createWebsite(token, randomHost(), "AI_WEIGHTED");
+        call(token, put("/api/websites/{id}", site), "{\"requestsPerSecond\":10,\"burstCapacity\":5}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors.burstCapacity").exists());
+        call(token, put("/api/websites/{id}", site), "{\"perClientRequestsPerSecond\":-1}")
+                .andExpect(status().isBadRequest());
+        call(token, put("/api/websites/{id}", site), "{\"requestsPerSecond\":10}")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.requestsPerSecond").value(10));
+        call(token, put("/api/websites/{id}", site), "{\"burstCapacity\":9}") // below the stored rate
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void backend429IsPassedThroughAndNeverRetried() throws Exception {
+        String token = register();
+        String host = randomHost();
+        String site = createWebsite(token, host, "ROUND_ROBIN");
+        FakeHttpServer a = start().respond("*", 429, "{\"error\":\"slow down\"}");
+        FakeHttpServer b = start().respond("*", 429, "{\"error\":\"slow down\"}");
+        String idA = addServer(token, site, "Server-1", a.url());
+        addServer(token, site, "Server-2", b.url());
+
+        mvc.perform(get("/x").header("Host", host))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().doesNotExist(ReverseProxyFilter.HDR_RETRIED));
+
+        assertThat(a.pageHits() + b.pageHits()).isEqualTo(1); // one attempt only
+        assertThat(servers.findById(UUID.fromString(idA)).orElseThrow().getConsecutiveFailures()).isZero();
+        call(token, get("/api/websites/{id}/traffic", site))
+                .andExpect(jsonPath("$.retriedRequests").value(0))
+                .andExpect(jsonPath("$.rejectedRateLimited").value(0)) // the gateway did not refuse it
+                .andExpect(jsonPath("$.servers[0].failedAttempts").value(0))
+                .andExpect(jsonPath("$.servers[1].failedAttempts").value(0));
+    }
+
+    private static org.springframework.test.web.servlet.request.RequestPostProcessor from(String ip) {
+        return r -> {
+            r.setRemoteAddr(ip);
+            return r;
+        };
     }
 
     // ------------------------------------------------------------------ helpers

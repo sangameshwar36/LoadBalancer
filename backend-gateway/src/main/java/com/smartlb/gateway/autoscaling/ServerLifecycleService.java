@@ -1,5 +1,6 @@
 package com.smartlb.gateway.autoscaling;
 
+import com.smartlb.gateway.common.exception.ApiException;
 import com.smartlb.gateway.common.exception.ConflictException;
 import com.smartlb.gateway.common.exception.NotFoundException;
 import com.smartlb.gateway.domain.BackendServer;
@@ -12,6 +13,7 @@ import com.smartlb.gateway.repository.BackendServerRepository;
 import com.smartlb.gateway.repository.ScalingEventLogRepository;
 import com.smartlb.gateway.server.dto.BackendServerResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -26,11 +28,14 @@ import java.util.concurrent.TimeUnit;
  * poll cycle of the same pool.
  * <pre>
  *  pause: HEALTHY/DEGRADED -&gt; DRAINING (no new requests) -&gt; wait in-flight == 0 or drain timeout
- *         -&gt; POST /lifecycle/pause (best effort) -&gt; PAUSED, aiScore 0
- *         DOWN/CIRCUIT_OPEN -&gt; PAUSED directly (nothing to drain)
- *  wake:  PAUSED -&gt; POST /lifecycle/resume (best effort) -&gt; GET /health
+ *         -&gt; docker stop {containerName} | POST /lifecycle/pause (best effort) -&gt; PAUSED, aiScore 0
+ *         DOWN/CIRCUIT_OPEN -&gt; PAUSED directly (nothing to drain; the container is still stopped)
+ *  wake:  PAUSED -&gt; docker start {containerName} (failure: stays PAUSED, 502) | POST /lifecycle/resume (best effort)
+ *         -&gt; GET /health (containers: polled until 2xx or smartlb.docker.start-timeout)
  *         -&gt; 2xx: HEALTHY, aiScore 50 (routed at once) | failure: CIRCUIT_OPEN (recovery probes take over)
  * </pre>
+ * Servers with a {@code containerName} use Docker (when {@code smartlb.docker.enabled}); all others, e.g. hosted
+ * Render URLs, use the HTTP lifecycle hooks.
  */
 @Slf4j
 @Service
@@ -42,26 +47,36 @@ public class ServerLifecycleService {
     private final ScalingEventLogRepository logRepository;
     private final TrafficStatsService traffic;
     private final LifecycleClient lifecycle;
+    private final DockerLifecycleClient docker;
+    private final DockerProperties dockerProps;
     private final MetricSmoother smoother;
     private final AutoscalingProperties props;
     private final PollerProperties pollerProps;
     private final TransactionTemplate tx;
 
     public ServerLifecycleService(BackendServerRepository serverRepository, ScalingEventLogRepository logRepository,
-                                  TrafficStatsService traffic, LifecycleClient lifecycle, MetricSmoother smoother,
+                                  TrafficStatsService traffic, LifecycleClient lifecycle,
+                                  DockerLifecycleClient docker, DockerProperties dockerProps, MetricSmoother smoother,
                                   AutoscalingProperties props, PollerProperties pollerProps,
                                   PlatformTransactionManager txManager) {
         this.serverRepository = serverRepository;
         this.logRepository = logRepository;
         this.traffic = traffic;
         this.lifecycle = lifecycle;
+        this.docker = docker;
+        this.dockerProps = dockerProps;
         this.smoother = smoother;
         this.props = props;
         this.pollerProps = pollerProps;
         this.tx = new TransactionTemplate(txManager);
     }
 
-    private record Start(String name, String baseUrl, String healthEndpoint, boolean drain) {
+    private record Start(String name, String baseUrl, String healthEndpoint, String containerName, boolean drain) {
+
+        /** Docker controls this server only if it names a container and Docker control is switched on. */
+        boolean usesDocker(DockerLifecycleClient docker) {
+            return containerName != null && docker.enabled();
+        }
     }
 
     /**
@@ -83,7 +98,8 @@ public class ServerLifecycleService {
             }
             b.setStatus(routable ? ServerStatus.DRAINING : ServerStatus.PAUSED);
             b.setAiScore(0.0);
-            return new Start(b.getServerName(), b.getBaseUrl(), b.getHealthEndpoint(), routable);
+            return new Start(b.getServerName(), b.getBaseUrl(), b.getHealthEndpoint(),
+                    b.hasContainer() ? b.getContainerName() : null, routable);
         });
 
         if (start.drain()) {
@@ -96,7 +112,13 @@ public class ServerLifecycleService {
                 log.info("Drain timeout for {}: pausing with {} request(s) still in flight", start.name(), left);
             }
         }
-        boolean acknowledged = lifecycle.pause(start.baseUrl());
+        // Only now, with nothing in flight, is the process taken away.
+        boolean viaDocker = start.usesDocker(docker);
+        boolean acknowledged = viaDocker ? docker.stopContainer(start.containerName()) : lifecycle.pause(start.baseUrl());
+        if (viaDocker && !acknowledged) {
+            log.warn("{} is PAUSED in the gateway but its container {} could not be stopped", start.name(),
+                    start.containerName());
+        }
 
         BackendServerResponse result = tx.execute(s -> serverRepository.findById(serverId)
                 .filter(b -> b.getBaseUrl().equals(start.baseUrl()))
@@ -114,8 +136,7 @@ public class ServerLifecycleService {
             throw new NotFoundException("Backend server not found");
         }
         record(websiteId, serverId, start.name(), ScalingEventLog.Action.SCALE_DOWN, result.status(), ctx);
-        log.info("{} {} paused ({}; backend hook {})", ctx.trigger(), start.name(), ctx.reason(),
-                acknowledged ? "acknowledged" : "not supported");
+        log.info("{} {} paused ({}; {})", ctx.trigger(), start.name(), ctx.reason(), hookOutcome(start, acknowledged));
         return result;
     }
 
@@ -130,11 +151,24 @@ public class ServerLifecycleService {
             if (b.getStatus() != ServerStatus.PAUSED) {
                 throw new ConflictException("Only a PAUSED server can be woken (it is " + b.getStatus() + ")");
             }
-            return new Start(b.getServerName(), b.getBaseUrl(), b.getHealthEndpoint(), false);
+            return new Start(b.getServerName(), b.getBaseUrl(), b.getHealthEndpoint(),
+                    b.hasContainer() ? b.getContainerName() : null, false);
         });
 
-        boolean acknowledged = lifecycle.resume(start.baseUrl());
-        boolean healthy = lifecycle.healthy(start.baseUrl(), start.healthEndpoint());
+        boolean viaDocker = start.usesDocker(docker);
+        boolean acknowledged;
+        boolean healthy;
+        if (viaDocker) {
+            acknowledged = docker.startContainer(start.containerName());
+            if (!acknowledged) { // nothing changed: still PAUSED, so the autoscaler can pick another server
+                throw new ApiException(HttpStatus.BAD_GATEWAY,
+                        "Could not start Docker container " + start.containerName() + " for " + start.name());
+            }
+            healthy = awaitHealthy(start);
+        } else {
+            acknowledged = lifecycle.resume(start.baseUrl());
+            healthy = lifecycle.healthy(start.baseUrl(), start.healthEndpoint());
+        }
 
         BackendServerResponse result = tx.execute(s -> serverRepository.findById(serverId)
                 .filter(b -> b.getBaseUrl().equals(start.baseUrl()) && b.getStatus() == ServerStatus.PAUSED)
@@ -158,13 +192,37 @@ public class ServerLifecycleService {
         }
         record(websiteId, serverId, start.name(), ScalingEventLog.Action.SCALE_UP, result.status(), ctx);
         if (healthy) {
-            log.info("{} {} woken ({}; backend hook {})", ctx.trigger(), start.name(), ctx.reason(),
-                    acknowledged ? "acknowledged" : "not supported");
+            log.info("{} {} woken ({}; {})", ctx.trigger(), start.name(), ctx.reason(),
+                    hookOutcome(start, acknowledged));
         } else {
             log.warn("{} {} woken but failed its health check: circuit OPEN until it recovers", ctx.trigger(),
                     start.name());
         }
         return result;
+    }
+
+    /** A freshly started container needs a moment to boot: poll its health endpoint until 2xx or the timeout. */
+    private boolean awaitHealthy(Start start) {
+        long deadline = System.nanoTime() + dockerProps.startTimeout().toNanos();
+        long pollMs = Math.max(50, dockerProps.healthPollInterval().toMillis());
+        while (true) {
+            if (lifecycle.healthy(start.baseUrl(), start.healthEndpoint())) {
+                return true;
+            }
+            if (System.nanoTime() >= deadline || Thread.currentThread().isInterrupted()) {
+                log.warn("Container {} of {} did not pass {} within {}", start.containerName(), start.name(),
+                        start.healthEndpoint(), dockerProps.startTimeout());
+                return false;
+            }
+            sleep(pollMs);
+        }
+    }
+
+    private String hookOutcome(Start start, boolean acknowledged) {
+        if (start.usesDocker(docker)) {
+            return "container " + start.containerName() + (acknowledged ? " ok" : " FAILED");
+        }
+        return "backend hook " + (acknowledged ? "acknowledged" : "not supported");
     }
 
     private BackendServer load(UUID websiteId, UUID serverId) {

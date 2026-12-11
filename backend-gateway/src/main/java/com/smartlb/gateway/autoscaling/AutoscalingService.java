@@ -42,9 +42,13 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ol>
  *   <li>samples the website's request rate from the proxy counters (one sample per poll interval);</li>
  *   <li>asks ml-engine {@code POST /predict-scale} for a decision (local policy-only fallback if it is down);</li>
+ *   <li>adds a gateway-side safety net: when an active server is {@code DEGRADED} and a paused one can be woken,
+ *       a {@code HOLD} (from ml-engine or the fallback) becomes a one-server {@code DEGRADED_SERVER_SCALE_UP};</li>
  *   <li>applies it through {@link ServerLifecycleService}: scale-downs wait {@code cooldownSeconds} after the last
- *       scaling action; scale-ups are not held by the cooldown, only spaced by {@code scale-up-settle} so the new
- *       capacity can show in the metrics before the next one.</li>
+ *       scaling action; knee / surge / event / policy scale-ups are not held by the cooldown, only spaced by
+ *       {@code scale-up-settle} so the new capacity can show in the metrics before the next one. Struggling-server
+ *       scale-ups ({@link #COOLDOWN_GATED_SCALE_UPS}) wait for the cooldown too, so a degraded server wakes the pool
+ *       one step at a time instead of all at once.</li>
  * </ol>
  * Request-triggered extra poll cycles do not re-evaluate: decisions follow the poll interval cadence.
  */
@@ -63,6 +67,10 @@ public class AutoscalingService {
     private final AutoscalingProperties props;
     private final PollerProperties pollerProps;
     private final TransactionTemplate readTx;
+
+    /** Scale-up reasons driven by one struggling server rather than pool-wide saturation: spaced by the cooldown. */
+    static final java.util.Set<String> COOLDOWN_GATED_SCALE_UPS =
+            java.util.Set.of("DEGRADED_SERVER_SCALE_UP", "SERVER_STRESS_SCALE_UP");
 
     private final Map<UUID, WebsiteState> states = new ConcurrentHashMap<>();
 
@@ -136,6 +144,7 @@ public class AutoscalingService {
         AutoscalingDecision decision = ml.predict(snap.request())
                 .map(r -> fromMl(r, snap))
                 .orElseGet(() -> fallback(snap, now));
+        decision = degradedGuard(snap, decision);
         decision = apply(websiteId, st, snap, decision, now);
         st.last = decision;
         return Optional.of(decision);
@@ -186,7 +195,7 @@ public class AutoscalingService {
 
     private long totalRequests(UUID websiteId) {
         TrafficStatsService.WebsiteTraffic t = traffic.peek(websiteId);
-        return t == null ? 0 : t.total();
+        return t == null ? 0 : t.accepted(); // rate-limited requests never reach the pool: not load to scale for
     }
 
     private void sampleRps(UUID websiteId, WebsiteState st, boolean force) {
@@ -236,7 +245,9 @@ public class AutoscalingService {
             byId.put(b.getId(), b);
             boolean routable = b.getStatus().isRoutable();
             ScoreRequest.Metrics metrics = routable
-                    ? smoother.get(b.getId(), b.getBaseUrl()).map(AutoscalingService::toContract).orElse(null)
+                    ? smoother.get(b.getId(), b.getBaseUrl())
+                        .map(m -> withGatewayInFlight(toContract(m), traffic.inFlight(websiteId, b.getId())))
+                        .orElse(null)
                     : null;
             List<ScoreRequest.Metrics> history = routable ? history(b.getId()) : List.of();
             Double baseline = routable ? metricLogRepository.findMinResponseTimeSince(b.getId(), baselineSince) : null;
@@ -274,7 +285,51 @@ public class AutoscalingService {
                 m.errorRate(), m.recordedAt());
     }
 
+    /**
+     * Requests in flight are the larger of what the backend reports and what the gateway itself has outstanding on
+     * that server right now, so request pressure shows even for backends whose {@code /metrics} under-reports it.
+     */
+    static ScoreRequest.Metrics withGatewayInFlight(ScoreRequest.Metrics m, int gatewayInFlight) {
+        if (gatewayInFlight <= 0 || (m.activeRequests() != null && m.activeRequests() >= gatewayInFlight)) {
+            return m;
+        }
+        return new ScoreRequest.Metrics(m.cpuUsage(), m.memoryUsage(), m.responseTimeMs(), gatewayInFlight,
+                m.errorRate(), m.recordedAt());
+    }
+
     // ------------------------------------------------------------------ decisions
+
+    /**
+     * Safety net that does not depend on the model: an active server is {@code DEGRADED}, a paused server is
+     * available and the pool is below {@code maxActiveServers}, yet the decision is {@code HOLD} (ml-engine
+     * disagreed, or is down and the fallback never scales on load). Wake one paused server.
+     */
+    static AutoscalingDecision degradedGuard(Snapshot snap, AutoscalingDecision d) {
+        if (d.action() != null && !"HOLD".equals(d.action())) {
+            return d;
+        }
+        List<BackendServer> active = snap.servers().values().stream().filter(b -> b.getStatus().isRoutable()).toList();
+        List<String> degraded = active.stream().filter(b -> b.getStatus() == ServerStatus.DEGRADED)
+                .map(BackendServer::getServerName).sorted().toList();
+        BackendServer next = snap.servers().values().stream()
+                .filter(b -> b.getStatus() == ServerStatus.PAUSED)
+                .min(Comparator.comparing(BackendServer::getServerName))
+                .orElse(null);
+        int max = Math.max(snap.min(), snap.max());
+        if (degraded.isEmpty() || next == null || active.size() >= max) {
+            return d;
+        }
+        String explanation = String.join(", ", degraded) + (degraded.size() == 1 ? " is" : " are")
+                + " DEGRADED while " + active.size() + " of at most " + max + " server(s) are active; waking "
+                + next.getServerName() + " (gateway safety net"
+                + (d.currentSaturation() == null ? ")." : ", pool saturation "
+                        + Math.round(d.currentSaturation() * 100) + "%).");
+        return new AutoscalingDecision(d.evaluatedAt(), d.source(), d.modelVersion(), "SCALE_UP",
+                "DEGRADED_SERVER_SCALE_UP", explanation, d.currentSaturation(), d.predictedSaturation(),
+                d.currentRps(), d.predictedRps(), d.confidence(), active.size(), active.size() + 1,
+                d.latencyElasticity(), d.kneeSaturation(), d.comfortSaturation(), d.activeEvent(),
+                List.of(next.getId()), List.of(next.getServerName()), null, d.servers());
+    }
 
     private static AutoscalingDecision fromMl(PredictScaleResponse r, Snapshot snap) {
         List<UUID> targets = r.targetServerIds() == null ? List.of() : r.targetServerIds();
@@ -352,8 +407,13 @@ public class AutoscalingService {
             if (st.lastScaleUpAt != null && now.isBefore(st.lastScaleUpAt.plus(props.scaleUpSettle()))) {
                 return d.withOutcome("SETTLING", d.targetServerNames());
             }
+            boolean gated = COOLDOWN_GATED_SCALE_UPS.contains(d.reason());
+            if (gated && st.lastActionAt != null && now.isBefore(st.lastActionAt.plusSeconds(snap.cooldownSeconds()))) {
+                return d.withOutcome("COOLDOWN", d.targetServerNames());
+            }
+            List<UUID> targets = gated ? d.targetServerIds().subList(0, 1) : d.targetServerIds();
             List<String> woken = new ArrayList<>();
-            for (UUID id : d.targetServerIds()) {
+            for (UUID id : targets) {
                 BackendServer b = snap.servers().get(id);
                 if (b == null || b.getStatus() != ServerStatus.PAUSED || active >= Math.max(snap.max(), 1)) {
                     continue;

@@ -4,6 +4,8 @@ const REASONS: Record<string, string> = {
   PREDICTIVE_SCHEDULED_EVENT: 'Scheduled event pre-warm',
   PREDICTIVE_SURGE: 'Predicted surge',
   SATURATION_KNEE_SCALE_UP: 'Latency knee',
+  DEGRADED_SERVER_SCALE_UP: 'Degraded server',
+  SERVER_STRESS_SCALE_UP: 'Server under stress',
   EXCESS_CAPACITY_SCALE_DOWN: 'Excess capacity',
   POLICY_MIN_ACTIVE_SERVERS: 'Below minimum servers',
   POLICY_MAX_ACTIVE_SERVERS: 'Above maximum servers',

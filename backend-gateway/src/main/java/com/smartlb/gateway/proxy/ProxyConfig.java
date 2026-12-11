@@ -2,6 +2,8 @@ package com.smartlb.gateway.proxy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.smartlb.gateway.monitoring.MetricCollectionCoordinator;
+import com.smartlb.gateway.ratelimit.ClientIpResolver;
+import com.smartlb.gateway.ratelimit.RateLimiterService;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -21,9 +23,11 @@ public class ProxyConfig {
                                                                   ProxyForwarder forwarder,
                                                                   TrafficStatsService traffic,
                                                                   MetricCollectionCoordinator coordinator,
-                                                                  ProxyProperties props, ObjectMapper json) {
-        var reg = new FilterRegistrationBean<>(
-                new ReverseProxyFilter(routing, forwarder, traffic, coordinator, props, json));
+                                                                  ProxyProperties props, ObjectMapper json,
+                                                                  RateLimiterService rateLimiter,
+                                                                  ClientIpResolver clientIp) {
+        var reg = new FilterRegistrationBean<>(new ReverseProxyFilter(routing, forwarder, traffic, coordinator,
+                props, json, rateLimiter, clientIp));
         reg.setName("reverseProxyFilter");
         reg.setOrder(FILTER_ORDER);
         reg.addUrlPatterns("/*");

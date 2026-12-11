@@ -7,6 +7,7 @@ import com.smartlb.gateway.common.util.HostNormalizer;
 import com.smartlb.gateway.domain.Customer;
 import com.smartlb.gateway.domain.RoutingStrategy;
 import com.smartlb.gateway.domain.Website;
+import com.smartlb.gateway.ratelimit.RateLimiterService;
 import com.smartlb.gateway.repository.BackendServerRepository;
 import com.smartlb.gateway.repository.CustomerRepository;
 import com.smartlb.gateway.repository.ScalingEventLogRepository;
@@ -47,6 +48,7 @@ public class WebsiteService {
     private final CurrentCustomer currentCustomer;
     private final TrafficEventRepository trafficEventRepository;
     private final ScalingEventLogRepository scalingEventLogRepository;
+    private final RateLimiterService rateLimiter;
 
     @Transactional
     public WebsiteDetailResponse create(CreateWebsiteRequest req) {
@@ -120,6 +122,21 @@ public class WebsiteService {
         if (req.cooldownSeconds() != null) {
             website.setCooldownSeconds(req.cooldownSeconds());
         }
+        if (req.requestsPerSecond() != null) {
+            website.setRequestsPerSecond(zeroToNull(req.requestsPerSecond()));
+        }
+        if (req.burstCapacity() != null) {
+            website.setBurstCapacity(zeroToNull(req.burstCapacity()));
+        }
+        if (req.perClientRequestsPerSecond() != null) {
+            website.setPerClientRequestsPerSecond(zeroToNull(req.perClientRequestsPerSecond()));
+        }
+        if (req.perClientBurstCapacity() != null) {
+            website.setPerClientBurstCapacity(zeroToNull(req.perClientBurstCapacity()));
+        }
+        checkBurst(website.getRequestsPerSecond(), website.getBurstCapacity(), "burstCapacity", "requestsPerSecond");
+        checkBurst(website.getPerClientRequestsPerSecond(), website.getPerClientBurstCapacity(),
+                "perClientBurstCapacity", "perClientRequestsPerSecond");
         if (website.getMinActiveServers() > website.getMaxActiveServers()) {
             throw new BadRequestException(req.minActiveServers() != null ? "minActiveServers" : "maxActiveServers",
                     "minActiveServers must not exceed maxActiveServers");
@@ -136,6 +153,18 @@ public class WebsiteService {
         trafficEventRepository.deleteAllByWebsiteId(website.getId());
         scalingEventLogRepository.deleteAllByWebsiteId(website.getId());
         websiteRepository.delete(website);
+        rateLimiter.forget(website.getId());
+    }
+
+    private static Integer zeroToNull(int v) {
+        return v == 0 ? null : v;
+    }
+
+    /** A bucket smaller than its refill rate could never hold a full second's worth of requests. */
+    private static void checkBurst(Integer rate, Integer burst, String burstField, String rateField) {
+        if (rate != null && burst != null && burst < rate) {
+            throw new BadRequestException(burstField, burstField + " must be at least " + rateField + " (" + rate + ")");
+        }
     }
 
     /**

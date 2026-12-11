@@ -17,6 +17,8 @@ export function TrafficPanel({ traffic, colors }: { traffic: WebsiteTraffic; col
         <StatTile label="Retried requests" value={fmtInt(traffic.retriedRequests)} sub={`${retryPct.toFixed(1)}% of requests failed over`} />
         <StatTile label="Successful (< 500)" value={fmtInt(traffic.successfulResponses)} />
         <StatTile label="Failed (≥ 500)" value={fmtInt(traffic.failedResponses)} />
+        <StatTile label="Accepted" value={fmtInt(traffic.acceptedRequests ?? traffic.totalRequests)} sub="let through the rate limiter" />
+        <StatTile label="Rate limited (429)" value={fmtInt(traffic.rejectedRateLimited ?? 0)} sub="refused by the gateway, never forwarded" />
       </div>
 
       <div>

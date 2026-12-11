@@ -20,6 +20,7 @@ import { AddServerForm } from '../components/console/AddServerForm';
 import { TrafficPanel } from '../components/console/TrafficPanel';
 import { HistoryCharts } from '../components/console/HistoryCharts';
 import { AutoscalingPanel } from '../components/console/AutoscalingPanel';
+import { RateLimitPanel } from '../components/console/RateLimitPanel';
 import { useToast } from '../components/Toast';
 
 const REFRESH_MS = 5_000;
@@ -102,6 +103,11 @@ export function WebsiteConsolePage() {
     } catch (e) {
       toast.show('error', `Could not remove ${s.serverName}`, (e as Error).message);
     }
+  }
+
+  async function updateRateLimits(req: UpdateWebsiteRequest) {
+    site.setData(await api.updateWebsite(websiteId, req));
+    toast.show('success', 'Rate limits saved', 'They apply to the next request; over-limit requests get HTTP 429.');
   }
 
   async function updateAutoscaling(req: UpdateWebsiteRequest) {
@@ -272,6 +278,10 @@ export function WebsiteConsolePage() {
           onCreateEvent={createSurgeEvent}
           onDeleteEvent={deleteSurgeEvent}
         />
+      </Card>
+
+      <Card title="Rate limiting">
+        <RateLimitPanel website={w} onUpdate={updateRateLimits} />
       </Card>
 
       <Card title="Add backend server">

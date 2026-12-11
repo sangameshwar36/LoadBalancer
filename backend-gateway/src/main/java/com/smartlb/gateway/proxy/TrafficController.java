@@ -51,7 +51,8 @@ public class TrafficController {
 
         return new WebsiteTrafficResponse(website.getId(), website.getName(), website.getDomainHost(),
                 website.getRoutingStrategy(), stats == null ? null : stats.since(),
-                stats == null ? 0 : stats.total(), stats == null ? 0 : stats.successful(),
-                stats == null ? 0 : stats.failed(), stats == null ? 0 : stats.retried(), sum, rows);
+                stats == null ? 0 : stats.total(), stats == null ? 0 : stats.accepted(),
+                stats == null ? 0 : stats.successful(), stats == null ? 0 : stats.failed(),
+                stats == null ? 0 : stats.retried(), stats == null ? 0 : stats.rejectedRateLimited(), sum, rows);
     }
 }

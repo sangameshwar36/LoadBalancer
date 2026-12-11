@@ -25,7 +25,7 @@ public record AdminOverviewResponse(
     }
 
     @JsonInclude(JsonInclude.Include.ALWAYS)
-    public record Traffic(Instant since, long totalRequests, long successfulResponses, long failedResponses,
-                          long retriedRequests) {
+    public record Traffic(Instant since, long totalRequests, long acceptedRequests, long successfulResponses,
+                          long failedResponses, long retriedRequests, long rejectedRateLimited) {
     }
 }

@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -36,6 +37,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -78,6 +84,8 @@ class AutoscalingIntegrationTest {
         r.add("spring.datasource.url",
                 () -> "jdbc:h2:mem:autoscaling-test;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
         r.add("smartlb.autoscaling.scale-up-settle", () -> "0s");
+        r.add("smartlb.docker.start-timeout", () -> "3s");
+        r.add("smartlb.docker.health-poll-interval", () -> "100ms");
     }
 
     @Autowired MockMvc mvc;
@@ -86,6 +94,8 @@ class AutoscalingIntegrationTest {
     @Autowired BackendServerRepository servers;
     @Autowired LifecycleSchemaUpgrade schemaUpgrade;
     @Autowired JdbcTemplate jdbc;
+    /** Real name policy; docker stop/start are stubbed per test (no Docker daemon in CI). */
+    @SpyBean DockerLifecycleClient docker;
 
     private final List<FakeHttpServer> backends = new ArrayList<>();
 
@@ -244,6 +254,79 @@ class AutoscalingIntegrationTest {
                 .andExpect(jsonPath("$[1].trigger").value("MANUAL"));
     }
 
+    // ================================================================== scenario 2b: a degraded server below the knee
+
+    @Test
+    void degradedActiveServerWakesPausedServerEvenWhenPoolSaturationIsLow() throws Exception {
+        Pool pool = pool(5, i -> backend(15 + i, 30));
+        pollNow(pool);
+        configure(pool, true, 1, 5, 0);
+        for (String name : List.of("Server-3", "Server-4", "Server-5")) {
+            pause(pool, name).andExpect(status().isOk());
+        }
+
+        // Server-2 is pinned at 99 % CPU and goes DEGRADED; the model still says HOLD (pool saturation 12 %).
+        pool.backend("Server-2").metrics(99, 45, 60, 4, 0.0);
+        for (int i = 0; i < 5 && statuses(pool).get("Server-2") != ServerStatus.DEGRADED; i++) {
+            pollNow(pool);
+        }
+        assertThat(statuses(pool).get("Server-2")).isEqualTo(ServerStatus.DEGRADED);
+        POLICY.set(AutoscalingIntegrationTest::hold);
+
+        AutoscalingDecision d = evaluate(pool);
+        assertThat(d.action()).isEqualTo("SCALE_UP");
+        assertThat(d.reason()).isEqualTo("DEGRADED_SERVER_SCALE_UP");
+        assertThat(d.outcome()).isEqualTo("APPLIED");
+        assertThat(d.currentSaturation()).isLessThan(0.5);
+        assertThat(d.targetServerNames()).containsExactly("Server-3"); // one step, first paused by name
+        assertThat(d.explanation()).contains("Server-2 is DEGRADED");
+        Map<String, ServerStatus> st = statuses(pool);
+        assertThat(st.get("Server-3")).isEqualTo(ServerStatus.HEALTHY);
+        assertThat(st.get("Server-4")).isEqualTo(ServerStatus.PAUSED);
+        assertThat(pool.backend("Server-3").hits("/lifecycle/resume")).isEqualTo(1);
+        call(pool.token, get("/api/websites/{id}/scaling-events", pool.site))
+                .andExpect(jsonPath("$[0].action").value("SCALE_UP"))
+                .andExpect(jsonPath("$[0].serverName").value("Server-3"))
+                .andExpect(jsonPath("$[0].reason").value("DEGRADED_SERVER_SCALE_UP"))
+                .andExpect(jsonPath("$[0].trigger").value("AUTOSCALER"));
+
+        // Still degraded: the next step waits for cooldownSeconds (no thrashing)...
+        configure(pool, true, 1, 5, 60);
+        AutoscalingDecision cooling = evaluate(pool);
+        assertThat(cooling.action()).isEqualTo("SCALE_UP");
+        assertThat(cooling.outcome()).isEqualTo("COOLDOWN");
+        assertThat(statuses(pool).get("Server-4")).isEqualTo(ServerStatus.PAUSED);
+
+        // ...never exceeds maxActiveServers...
+        configure(pool, true, 1, 3, 0);
+        assertThat(evaluate(pool).action()).isEqualTo("HOLD");
+        assertThat(statuses(pool).get("Server-4")).isEqualTo(ServerStatus.PAUSED);
+
+        // ...and still works with ml-engine down (the fallback alone would never scale on load).
+        configure(pool, true, 1, 5, 0);
+        POLICY.set(req -> {
+            throw new IllegalStateException("ml-engine down");
+        });
+        AutoscalingDecision fallback = evaluate(pool);
+        assertThat(fallback.source()).isEqualTo("FALLBACK");
+        assertThat(fallback.reason()).isEqualTo("DEGRADED_SERVER_SCALE_UP");
+        assertThat(fallback.outcome()).isEqualTo("APPLIED");
+        assertThat(statuses(pool).get("Server-4")).isEqualTo(ServerStatus.HEALTHY);
+        assertThat(statuses(pool).get("Server-5")).isEqualTo(ServerStatus.PAUSED);
+    }
+
+    @Test
+    void gatewayInFlightRequestsAreReportedAsRequestPressure() {
+        Instant at = Instant.now();
+        var reported = new com.smartlb.gateway.contract.ScoreRequest.Metrics(10.0, 20.0, 35.0, 1, 0.0, at);
+        // The backend says 1 in flight but the gateway has 12 outstanding on it: ml-engine sees 12.
+        assertThat(AutoscalingService.withGatewayInFlight(reported, 12).activeRequests()).isEqualTo(12);
+        assertThat(AutoscalingService.withGatewayInFlight(reported, 12).responseTimeMs()).isEqualTo(35.0);
+        assertThat(AutoscalingService.withGatewayInFlight(reported, 0)).isSameAs(reported);
+        var unknown = new com.smartlb.gateway.contract.ScoreRequest.Metrics(10.0, 20.0, 35.0, null, 0.0, at);
+        assertThat(AutoscalingService.withGatewayInFlight(unknown, 3).activeRequests()).isEqualTo(3);
+    }
+
     // ================================================================== scenario 3: Seasonal Sale pre-warm
 
     @Test
@@ -361,6 +444,82 @@ class AutoscalingIntegrationTest {
                 .andExpect(status().isNotFound());
         call(other, get("/api/websites/{id}/scaling-events", pool.site)).andExpect(status().isNotFound());
         call(other, get("/api/websites/{id}/traffic-events", pool.site)).andExpect(status().isNotFound());
+    }
+
+    // ================================================================== Docker container lifecycle
+
+    @Test
+    void containerBackedServerIsStoppedOnScaleDownAndStartedOnScaleUp() throws Exception {
+        Pool pool = pool(3, i -> backend(10 + i, 30));
+        FakeHttpServer s3 = pool.backend("Server-3");
+        call(pool.token, put("/api/websites/{id}/servers/{s}", pool.site, pool.ids.get("Server-3")),
+                "{\"containerName\":\"smartlb-server-3\"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.containerName").value("smartlb-server-3"));
+        doAnswer(inv -> { // the stopped container stops answering
+            s3.respond("/health", 503, "{}");
+            return true;
+        }).when(docker).stopContainer("smartlb-server-3");
+        doAnswer(inv -> { // the started container boots, then passes /health ~400 ms later
+            CompletableFuture.runAsync(() -> s3.respond("/health", 200, "{}"),
+                    CompletableFuture.delayedExecutor(400, java.util.concurrent.TimeUnit.MILLISECONDS));
+            return true;
+        }).when(docker).startContainer("smartlb-server-3");
+
+        pollNow(pool);
+        configure(pool, true, 2, 3, 0);
+        POLICY.set(AutoscalingIntegrationTest::lowLoadScaleDown); // Server-3 has the highest CPU, lowest score
+        assertThat(evaluate(pool).outcome()).isEqualTo("APPLIED");
+        assertThat(statuses(pool).get("Server-3")).isEqualTo(ServerStatus.PAUSED);
+        verify(docker).stopContainer("smartlb-server-3");
+        assertThat(s3.hits("/lifecycle/pause")).isZero(); // Docker replaces the HTTP hook
+        assertThat(servers.findById(UUID.fromString(pool.ids.get("Server-3"))).orElseThrow().getAiScore()).isZero();
+
+        pollNow(pool); // a stopped container is skipped by the poller, not marked DOWN / CIRCUIT_OPEN
+        assertThat(statuses(pool).get("Server-3")).isEqualTo(ServerStatus.PAUSED);
+
+        POLICY.set(req -> wakePaused(req, 1, "PREDICTED_SATURATION"));
+        assertThat(evaluate(pool).outcome()).isEqualTo("APPLIED");
+        verify(docker).startContainer("smartlb-server-3");
+        assertThat(s3.hits("/lifecycle/resume")).isZero();
+        assertThat(statuses(pool).get("Server-3")).isEqualTo(ServerStatus.HEALTHY); // waited for /health 200
+
+        // A server without a container keeps the HTTP hooks.
+        pause(pool, "Server-2").andExpect(status().isOk());
+        assertThat(pool.backend("Server-2").hits("/lifecycle/pause")).isEqualTo(1);
+        verify(docker, never()).stopContainer(org.mockito.ArgumentMatchers.argThat(n -> !n.equals("smartlb-server-3")));
+    }
+
+    @Test
+    void failedContainerStartLeavesServerPaused() throws Exception {
+        Pool pool = pool(2, i -> backend(10 + i, 30));
+        call(pool.token, put("/api/websites/{id}/servers/{s}", pool.site, pool.ids.get("Server-2")),
+                "{\"containerName\":\"smartlb-server-2\"}").andExpect(status().isOk());
+        doReturn(true).when(docker).stopContainer(anyString());
+        doReturn(false).when(docker).startContainer(anyString());
+
+        pause(pool, "Server-2").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PAUSED"));
+        call(pool.token, post("/api/websites/{id}/servers/{s}/wake", pool.site, pool.ids.get("Server-2")))
+                .andExpect(status().isBadGateway());
+        assertThat(statuses(pool).get("Server-2")).isEqualTo(ServerStatus.PAUSED);
+    }
+
+    @Test
+    void containerNameIsValidatedAndClearable() throws Exception {
+        Pool pool = pool(1, i -> backend(10 + i, 30));
+        String server = pool.ids.get("Server-1");
+        for (String bad : List.of("postgres", "smartlb-gateway", "smartlb-server-1; rm -rf /", "-smartlb-server-1")) {
+            call(pool.token, put("/api/websites/{id}/servers/{s}", pool.site, server),
+                    MAPPER.writeValueAsString(Map.of("containerName", bad)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.fieldErrors.containerName").exists());
+        }
+        call(pool.token, put("/api/websites/{id}/servers/{s}", pool.site, server),
+                "{\"containerName\":\"  smartlb-server-1 \"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.containerName").value("smartlb-server-1"));
+        call(pool.token, put("/api/websites/{id}/servers/{s}", pool.site, server), "{\"serverName\":\"S1\"}")
+                .andExpect(jsonPath("$.containerName").value("smartlb-server-1")); // omitted: unchanged
+        call(pool.token, put("/api/websites/{id}/servers/{s}", pool.site, server), "{\"containerName\":\"\"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.containerName").doesNotExist());
     }
 
     @Test
@@ -544,7 +703,9 @@ class AutoscalingIntegrationTest {
                 o.put("server_id", s.get("server_id").asText());
                 o.put("score", score);
                 o.put("weight", 0.0);
-                o.put("recommended_status", "HEALTHY");
+                // Like ml-engine's scorer: a reachable server at >= 90 % CPU is DEGRADED.
+                o.put("recommended_status", m != null && !m.isNull() && m.get("cpu_usage").asDouble() >= 90
+                        ? "DEGRADED" : "HEALTHY");
             }
             return res.toString();
         } catch (Exception e) {

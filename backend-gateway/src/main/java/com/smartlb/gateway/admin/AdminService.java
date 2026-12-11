@@ -64,8 +64,8 @@ public class AdminService {
                 websiteRepository.countByIsActiveTrue(),
                 new AdminOverviewResponse.Servers(totalServers, healthy, degraded, down, circuitOpen,
                         degraded + down + circuitOpen, draining, paused),
-                new AdminOverviewResponse.Traffic(t.since(), t.totalRequests(), t.successfulResponses(),
-                        t.failedResponses(), t.retriedRequests()),
+                new AdminOverviewResponse.Traffic(t.since(), t.totalRequests(), t.acceptedRequests(),
+                        t.successfulResponses(), t.failedResponses(), t.retriedRequests(), t.rejectedRateLimited()),
                 Instant.now());
     }
 

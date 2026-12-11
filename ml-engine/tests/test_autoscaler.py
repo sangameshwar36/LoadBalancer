@@ -181,6 +181,67 @@ def test_knee_without_paused_servers_holds_at_max_capacity():
     assert res.action.value == "HOLD" and res.reason == "AT_MAX_CAPACITY"
 
 
+# ---------------------------------------------------------------- scenario 2b: struggling servers below the knee
+
+def two_active_three_paused(statuses=("HEALTHY", "HEALTHY"), current=None, hist=None, baseline=30):
+    servers = [server(i, status=st, history=hist or steady(20, 35, 1), current=current or sample(20, 35, 1),
+                      baseline=baseline) for i, st in zip((1, 2), statuses)]
+    return servers + [server(i, status="PAUSED", score=0.0) for i in (3, 4, 5)]
+
+
+def test_degraded_server_wakes_one_paused_server_below_the_knee():
+    res = decide(request(two_active_three_paused(("HEALTHY", "DEGRADED")), [30.0] * 12, mn=1, mx=5))
+    assert res.current_saturation < KNEE_SATURATION       # pool average alone would HOLD
+    assert res.action.value == "SCALE_UP" and res.reason == "DEGRADED_SERVER_SCALE_UP"
+    assert [u.int for u in res.target_server_ids] == [3]  # one step at a time
+    assert res.desired_active_servers == 3
+    assert "Server-2" in res.explanation
+
+
+def test_degraded_server_respects_max_and_blocks_scale_down():
+    at_max = decide(request(two_active_three_paused(("HEALTHY", "DEGRADED")), [30.0] * 12, mn=1, mx=2))
+    assert at_max.action.value == "HOLD"
+    # Idle enough to shrink, but never while a server is struggling.
+    servers = low_load_pool([1, 2, 3])
+    servers[2]["status"] = "DEGRADED"
+    assert decide(request(servers, [6.0] * 12, mn=1, mx=5)).action.value == "HOLD"
+    assert decide(request(low_load_pool([1, 2, 3]), [6.0] * 12, mn=1, mx=5)).action.value == "SCALE_DOWN"
+
+
+def test_lightweight_container_latency_spike_counts_as_saturation():
+    # CPU/RAM barely move, but latency is 3x its baseline with requests piling up: the queue is saturated.
+    row = build_row(Metrics(cpu_usage=12, memory_usage=20, response_time_ms=105, active_requests=9,
+                            error_rate=0), 35)
+    assert row.saturation() >= KNEE_SATURATION
+    servers = two_active_three_paused(current=sample(12, 105, 9, mem=20), hist=steady(12, 100, 9, mem=20),
+                                      baseline=35)
+    res = decide(request(servers, [40.0] * 12, mn=1, mx=5))
+    assert res.action.value == "SCALE_UP"
+    assert res.current_saturation >= KNEE_SATURATION
+
+
+def test_millisecond_jitter_is_not_queueing():
+    # A 3 ms service answering in 7 ms is not a 2x queue: inflation is measured against MIN_SERVICE_MS.
+    assert build_row(Metrics(response_time_ms=7), 3).rho == pytest.approx(0.0)
+    assert build_row(Metrics(response_time_ms=100), 3).rho == pytest.approx(0.75)
+
+
+def test_hot_or_erroring_server_under_load_wakes_capacity():
+    hot = two_active_three_paused()
+    hot[1]["metrics"] = sample(25, 80, 3)             # one server at 2.7x latency, the other fine
+    hot[1]["history"] = steady(25, 80, 3)
+    res = decide(request(hot, [30.0] * 12, mn=1, mx=5))
+    assert res.current_saturation < KNEE_SATURATION
+    assert res.action.value == "SCALE_UP" and res.reason == "SERVER_STRESS_SCALE_UP"
+
+    erroring = two_active_three_paused()
+    erroring[0]["metrics"] = sample(20, 35, 1, err=0.08)
+    res = decide(request(erroring, [30.0] * 12, mn=1, mx=5))
+    assert res.action.value == "SCALE_UP" and res.reason == "SERVER_STRESS_SCALE_UP"
+    # No traffic: an erroring idle server is not a capacity problem.
+    assert decide(request(erroring, [0.0] * 12, mn=1, mx=5)).action.value != "SCALE_UP"
+
+
 # ---------------------------------------------------------------- scenario 3: scheduled event pre-warm
 
 def sale(start_in_min, end_in_min=120, pre_warm=15, target=5, mult=3.0):

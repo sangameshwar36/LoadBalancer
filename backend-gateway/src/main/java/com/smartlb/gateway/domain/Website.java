@@ -107,6 +107,32 @@ public class Website extends AuditableEntity {
     @Column(name = "cooldown_seconds", nullable = false)
     private Integer cooldownSeconds = 25;
 
+    // ---- Proxy rate limiting (token buckets). null = no limit. Nullable, so ddl-auto=update adds them as-is.
+
+    /** All of this website's traffic together: sustained requests per second. */
+    @Min(1)
+    @Max(1_000_000)
+    @Column(name = "requests_per_second")
+    private Integer requestsPerSecond;
+
+    /** Short bursts above {@link #requestsPerSecond} the website accepts (bucket size); null = same as the rate. */
+    @Min(1)
+    @Max(10_000_000)
+    @Column(name = "burst_capacity")
+    private Integer burstCapacity;
+
+    /** Each client IP (IPv6: each /64) separately: sustained requests per second. */
+    @Min(1)
+    @Max(1_000_000)
+    @Column(name = "per_client_requests_per_second")
+    private Integer perClientRequestsPerSecond;
+
+    /** Per-client bucket size; null = same as {@link #perClientRequestsPerSecond}. */
+    @Min(1)
+    @Max(10_000_000)
+    @Column(name = "per_client_burst_capacity")
+    private Integer perClientBurstCapacity;
+
     @OneToMany(mappedBy = "website", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<BackendServer> backendServers = new ArrayList<>();
 

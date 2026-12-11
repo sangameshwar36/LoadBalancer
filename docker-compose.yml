@@ -34,6 +34,11 @@ services:
       - "host.docker.internal:host-gateway"   # Linux; Docker Desktop provides it already
     volumes:
       - gateway-data:/app/data
+      # Docker container autoscaling (servers registered with containerName=smartlb-server-N): uncomment both,
+      # and give group_add the GID that owns the socket on your host (stat -c %g /var/run/docker.sock; Docker
+      # Desktop: 0). Socket access is root-equivalent on the host: only do this on a machine you control.
+      # - /var/run/docker.sock:/var/run/docker.sock
+    # group_add: ["0"]
     depends_on:
       ml-engine:
         condition: service_healthy

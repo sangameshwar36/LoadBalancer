@@ -30,22 +30,24 @@ public class TrafficStatsService {
 
     /** Platform-wide totals over every website seen since start-up (includes websites deleted since). */
     public PlatformTraffic totals() {
-        long total = 0, successful = 0, failed = 0, retried = 0;
+        long total = 0, successful = 0, failed = 0, retried = 0, rejected = 0;
         Instant since = null;
         for (WebsiteTraffic t : websites.values()) {
             total += t.total();
             successful += t.successful();
             failed += t.failed();
             retried += t.retried();
+            rejected += t.rejectedRateLimited();
             if (since == null || t.since().isBefore(since)) {
                 since = t.since();
             }
         }
-        return new PlatformTraffic(since, total, successful, failed, retried);
+        return new PlatformTraffic(since, total, total - rejected, successful, failed, retried, rejected);
     }
 
-    public record PlatformTraffic(Instant since, long totalRequests, long successfulResponses,
-                                  long failedResponses, long retriedRequests) {
+    /** {@code totalRequests = acceptedRequests + rejectedRateLimited}. */
+    public record PlatformTraffic(Instant since, long totalRequests, long acceptedRequests, long successfulResponses,
+                                  long failedResponses, long retriedRequests, long rejectedRateLimited) {
     }
 
     /** Requests currently being forwarded to this server by this gateway (drain check). */
@@ -61,9 +63,11 @@ public class TrafficStatsService {
 
     public static final class WebsiteTraffic {
         private final Instant since;
-        /** Requests that matched this website's host. */
+        /** Requests that matched this website's host (accepted + rate limited). */
         final LongAdder total = new LongAdder();
-        /** Final answer to the client below 500. */
+        /** Requests refused with 429 by the gateway's own rate limiter (never forwarded). */
+        final LongAdder rejectedRateLimited = new LongAdder();
+        /** Final answer to the client below 500 (accepted requests only). */
         final LongAdder successful = new LongAdder();
         /** Final answer 5xx: backend error after retry, no backend available, or gateway 502/504. */
         final LongAdder failed = new LongAdder();
@@ -93,6 +97,15 @@ public class TrafficStatsService {
 
         public long retried() {
             return retried.sum();
+        }
+
+        public long rejectedRateLimited() {
+            return rejectedRateLimited.sum();
+        }
+
+        /** Requests let through the rate limiter: the demand the backend pool actually had to serve. */
+        public long accepted() {
+            return Math.max(0, total() - rejectedRateLimited());
         }
 
         public ServerTraffic server(UUID serverId) {

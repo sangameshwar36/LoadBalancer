@@ -81,6 +81,20 @@ public class BackendServer extends AuditableEntity {
     @Column(name = "metrics_endpoint", nullable = false, length = 255)
     private String metricsEndpoint = "/metrics";
 
+    /**
+     * Optional Docker container that runs this backend. When set, the autoscaler stops / starts the container on
+     * scale-down / scale-up; when null, it uses the backend's HTTP {@code /lifecycle/pause|resume} hooks instead
+     * (e.g. hosted backends such as Render URLs).
+     */
+    @Size(max = 128)
+    @Column(name = "container_name", length = 128)
+    private String containerName;
+
+    /** Whether scale-down/up should stop/start a Docker container rather than call the HTTP lifecycle hooks. */
+    public boolean hasContainer() {
+        return containerName != null && !containerName.isBlank();
+    }
+
     @NotNull
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)

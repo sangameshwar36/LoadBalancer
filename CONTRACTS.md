@@ -391,7 +391,7 @@ with autoscaling enabled, after its poll cycle. Model: `ml-engine/app/autoscaler
 
 | `action` | `reason` | `targetServerIds` |
 |---|---|---|
-| `SCALE_UP` | `POLICY_MIN_ACTIVE_SERVERS`, `PREDICTIVE_SCHEDULED_EVENT`, `SATURATION_KNEE_SCALE_UP`, `PREDICTIVE_SURGE` | `PAUSED` servers to wake, in order |
+| `SCALE_UP` | `POLICY_MIN_ACTIVE_SERVERS`, `PREDICTIVE_SCHEDULED_EVENT`, `SATURATION_KNEE_SCALE_UP`, `PREDICTIVE_SURGE`, `DEGRADED_SERVER_SCALE_UP`, `SERVER_STRESS_SCALE_UP` | `PAUSED` servers to wake, in order (one for the last two, which the gateway spaces by `cooldownSeconds`) |
 | `SCALE_DOWN` | `POLICY_MAX_ACTIVE_SERVERS`, `EXCESS_CAPACITY_SCALE_DOWN` | exactly one active server to drain and pause |
 | `HOLD` | `STABLE`, `AT_MAX_CAPACITY`, `INSUFFICIENT_DATA` | empty |
 

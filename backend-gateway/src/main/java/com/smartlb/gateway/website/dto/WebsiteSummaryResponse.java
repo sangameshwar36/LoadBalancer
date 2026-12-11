@@ -18,6 +18,10 @@ public record WebsiteSummaryResponse(
         int minActiveServers,
         int maxActiveServers,
         int cooldownSeconds,
+        Integer requestsPerSecond,
+        Integer burstCapacity,
+        Integer perClientRequestsPerSecond,
+        Integer perClientBurstCapacity,
         long serverCount,
         long healthyServerCount,
         Instant createdAt,
@@ -26,6 +30,7 @@ public record WebsiteSummaryResponse(
     public static WebsiteSummaryResponse from(Website w, long serverCount, long healthyServerCount) {
         return new WebsiteSummaryResponse(w.getId(), w.getName(), w.getDomainHost(), w.getRoutingStrategy(),
                 w.getIsActive(), w.isAutoscalingEnabled(), w.getMinActiveServers(), w.getMaxActiveServers(),
-                w.getCooldownSeconds(), serverCount, healthyServerCount, w.getCreatedAt(), w.getUpdatedAt());
+                w.getCooldownSeconds(), w.getRequestsPerSecond(), w.getBurstCapacity(),
+                w.getPerClientRequestsPerSecond(), w.getPerClientBurstCapacity(), serverCount, healthyServerCount, w.getCreatedAt(), w.getUpdatedAt());
     }
 }

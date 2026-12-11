@@ -5,6 +5,7 @@ import com.smartlb.gateway.domain.RoutingStrategy;
 import com.smartlb.gateway.domain.Website;
 import com.smartlb.gateway.monitoring.HealthTransitions;
 import com.smartlb.gateway.monitoring.PollerProperties;
+import com.smartlb.gateway.ratelimit.RateLimitPolicy;
 import com.smartlb.gateway.repository.BackendServerRepository;
 import com.smartlb.gateway.repository.WebsiteRepository;
 import lombok.extern.slf4j.Slf4j;
@@ -108,7 +109,7 @@ public class ProxyRoutingService {
                 .toList();
         List<RouteTarget> scored = routable.stream().filter(t -> t.aiScore() > 0).toList();
         return new ResolvedRoute(w.getId(), w.getName(), w.getRoutingStrategy(),
-                scored.isEmpty() ? routable : scored);
+                scored.isEmpty() ? routable : scored, RateLimitPolicy.from(w));
     }
 
     // ------------------------------------------------------------------ selection

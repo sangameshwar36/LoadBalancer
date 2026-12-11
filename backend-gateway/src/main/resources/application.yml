@@ -102,13 +102,33 @@ smartlb:
     baseline-window: 30m                    # lowest latency in this window = a server's unloaded service time
     drain-timeout: 3s                       # DRAINING -> PAUSED after in-flight requests finish, or this long
     lifecycle-timeout: 1500ms               # /lifecycle/pause|resume calls and the wake-up /health check
-    scale-up-settle: 10s                    # gap between two autoscaler scale-ups (cooldownSeconds only delays scale-downs)
+    scale-up-settle: 10s                    # gap between two autoscaler scale-ups (cooldownSeconds delays scale-downs and degraded/stress scale-ups)
     log-retention: 7d                       # scaling decision timeline
+  docker:
+    # Servers registered with a containerName are stopped (scale-down) / started (scale-up) through the Docker
+    # Engine API; servers without one use the HTTP /lifecycle/pause|resume hooks. The client connects lazily, so
+    # the gateway runs fine without Docker. In a container, mount the socket: -v /var/run/docker.sock:/var/run/docker.sock
+    enabled: ${SMARTLB_DOCKER_ENABLED:true}
+    host: ${DOCKER_HOST:unix:///var/run/docker.sock}
+    container-name-prefix: ${SMARTLB_DOCKER_CONTAINER_PREFIX:smartlb-server-}  # tenants may only control these
+    stop-timeout: 10s                       # docker stop grace period before SIGKILL
+    start-timeout: 30s                      # a started container must pass its /health within this
+    health-poll-interval: 500ms
+    api-timeout: 30s
   proxy:
     connect-timeout: ${PROXY_CONNECT_TIMEOUT:2s}  # connection failure -> passive failure + retry
     read-timeout: ${PROXY_READ_TIMEOUT:30s}       # time until backend response headers
     max-request-body: ${PROXY_MAX_REQUEST_BODY:10485760}  # bytes (10 MiB); buffered so the retry can replay it, larger is 413
-    retry-statuses: 502,503,504
+    retry-statuses: 502,503,504                   # 429 is never retried, even if listed here
+  rate-limit:
+    # Limits are set per website (requestsPerSecond / burstCapacity, perClientRequestsPerSecond /
+    # perClientBurstCapacity). These are the gateway-wide knobs of the in-memory Bucket4j buckets.
+    # Proxies whose X-Forwarded-For is believed when they are the TCP peer, e.g. 10.0.0.0/8,192.168.1.5.
+    # Empty: the client is always the TCP peer (X-Forwarded-For ignored, so it cannot be spoofed). Leave empty when
+    # server.forward-headers-strategy=native already resolves the client (production Caddy setup).
+    trusted-proxies: ${SMARTLB_TRUSTED_PROXIES:}
+    max-tracked-clients: 100000             # per-client buckets kept (LRU beyond that)
+    client-idle-timeout: 10m                # idle client buckets are dropped (they would be full again)
 
 logging:
   level:

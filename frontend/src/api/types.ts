@@ -36,6 +36,11 @@ export interface WebsiteSummary {
   minActiveServers: number;
   maxActiveServers: number;
   cooldownSeconds: number;
+  /** Gateway rate limits (token buckets); absent = off. */
+  requestsPerSecond?: number | null;
+  burstCapacity?: number | null;
+  perClientRequestsPerSecond?: number | null;
+  perClientBurstCapacity?: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -74,6 +79,11 @@ export interface UpdateWebsiteRequest {
   minActiveServers?: number;
   maxActiveServers?: number;
   cooldownSeconds?: number;
+  /** 0 removes the limit. A burst must be at least its rate. */
+  requestsPerSecond?: number;
+  burstCapacity?: number;
+  perClientRequestsPerSecond?: number;
+  perClientBurstCapacity?: number;
 }
 
 export interface CreateServerRequest {
@@ -159,6 +169,9 @@ export interface WebsiteTraffic {
   successfulResponses: number;
   failedResponses: number;
   retriedRequests: number;
+  /** totalRequests = acceptedRequests + rejectedRateLimited (older gateways omit both). */
+  acceptedRequests?: number;
+  rejectedRateLimited?: number;
   totalRoutedAttempts: number;
   servers: ServerTraffic[];
 }
@@ -259,7 +272,7 @@ export interface AdminOverview {
   activeWebsites: number;
   servers: { total: number; healthy: number; degraded: number; down: number; circuitOpen: number; unhealthy: number; draining?: number; paused?: number };
   /** In-memory counters since the gateway started (`since` is null before the first routed request). */
-  traffic: { since: string | null; totalRequests: number; successfulResponses: number; failedResponses: number; retriedRequests: number };
+  traffic: { since: string | null; totalRequests: number; successfulResponses: number; failedResponses: number; retriedRequests: number; acceptedRequests?: number; rejectedRateLimited?: number };
   generatedAt: string;
 }
 

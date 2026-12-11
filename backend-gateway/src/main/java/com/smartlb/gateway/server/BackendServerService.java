@@ -1,6 +1,8 @@
 package com.smartlb.gateway.server;
 
+import com.smartlb.gateway.autoscaling.DockerLifecycleClient;
 import com.smartlb.gateway.common.exception.ApiException;
+import com.smartlb.gateway.common.exception.BadRequestException;
 import com.smartlb.gateway.common.exception.ConflictException;
 import com.smartlb.gateway.common.exception.NotFoundException;
 import com.smartlb.gateway.common.util.UrlNormalizer;
@@ -40,6 +42,7 @@ public class BackendServerService {
     private final WebsiteService websiteService;
     private final CurrentCustomer currentCustomer;
     private final BackendUrlPolicy urlPolicy;
+    private final DockerLifecycleClient docker;
 
     @Transactional
     public BackendServerResponse add(UUID websiteId, CreateBackendServerRequest req) {
@@ -59,6 +62,7 @@ public class BackendServerService {
         server.setWebsite(website);
         server.setHealthEndpoint(UrlNormalizer.normalizePath(req.healthEndpoint(), "/health"));
         server.setMetricsEndpoint(UrlNormalizer.normalizePath(req.metricsEndpoint(), "/metrics"));
+        server.setContainerName(containerName(req.containerName()));
         server.resetRuntimeState(); // HEALTHY, aiScore 50.0, 0 failures
 
         return BackendServerResponse.from(saveCheckingUrl(server), website.getId());
@@ -105,6 +109,9 @@ public class BackendServerService {
         if (req.metricsEndpoint() != null) {
             server.setMetricsEndpoint(UrlNormalizer.normalizePath(req.metricsEndpoint(), "/metrics"));
         }
+        if (req.containerName() != null) {
+            server.setContainerName(containerName(req.containerName()));
+        }
 
         return BackendServerResponse.from(saveCheckingUrl(server), websiteId);
     }
@@ -114,6 +121,21 @@ public class BackendServerService {
         BackendServer server = findOwned(websiteId, serverId);
         metricLogRepository.deleteAllByBackendServerId(server.getId());
         serverRepository.delete(server);
+    }
+
+    /**
+     * Normalizes an optional container name: null/blank means "no container" (HTTP lifecycle hooks). Anything else
+     * must pass the Docker policy, so a tenant can never point the autoscaler at an unrelated host container.
+     */
+    private String containerName(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String name = raw.trim();
+        docker.nameViolation(name).ifPresent(v -> {
+            throw new BadRequestException("containerName", v);
+        });
+        return name;
     }
 
     private BackendServer findOwned(UUID websiteId, UUID serverId) {

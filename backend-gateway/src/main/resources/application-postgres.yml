@@ -20,6 +20,10 @@ smartlb:
     allow-private-backends: ${SMARTLB_ALLOW_PRIVATE_BACKENDS:false}
     jwt:
       secret: ${JWT_SECRET}
+  docker:
+    # Production: off unless you run the backend containers on the gateway's own Docker host. Giving the gateway the
+    # Docker socket is root-equivalent on that host; keep container-name-prefix narrow when you enable it.
+    enabled: ${SMARTLB_DOCKER_ENABLED:false}
   admin:
     # No default admin in production: set both to create one on startup (skipped, with a log line, otherwise).
     email: ${SMARTLB_ADMIN_EMAIL:}
